@@ -750,7 +750,29 @@ wrapper_physical_device_init(struct wrapper_instance *instance,
    struct vk_device_extension_table *wsi_exts = &pdevice->vk.supported_extensions;
    struct vk_device_extension_table visible_extensions = *wsi_exts;
    struct vk_device_extension_table *exts = &visible_extensions;
+   /* Opt-in translation for D3D clients on the Android Qualcomm ICD.
+    * Never infer a missing extension from the application's spoofed identity. */
+   const uint32_t api = pdevice->properties2.properties.apiVersion;
+   if (pdevice->driver_properties.driverID == VK_DRIVER_ID_QUALCOMM_PROPRIETARY &&
+       api >= VK_API_VERSION_1_3 && api < VK_API_VERSION_1_4 &&
+       (engine_is(engine_name, "DXVK") || engine_is(engine_name, "vkd3d") ||
+        engine_is(engine_name, "VKD3D"))) {
+      pdevice->emulate_m5 = !pdevice->base_supported_extensions.KHR_maintenance5 &&
+         supported_features->dynamicRendering &&
+         debug_get_bool_option("WRAPPER_EMULATE_MAINTENANCE5", false);
+      pdevice->emulate_m6 = !pdevice->base_supported_extensions.KHR_maintenance6 &&
+         debug_get_bool_option("WRAPPER_EMULATE_MAINTENANCE6", false);
+      exts->KHR_maintenance5 |= pdevice->emulate_m5;
+      exts->KHR_maintenance6 |= pdevice->emulate_m6;
+   }
    wrapper_apply_device_extension_blacklist(exts);
+   pdevice->emulate_m5 &= exts->KHR_maintenance5;
+   pdevice->emulate_m6 &= exts->KHR_maintenance6;
+   supported_features->maintenance5 |= pdevice->emulate_m5;
+   supported_features->maintenance6 |= pdevice->emulate_m6;
+   if (pdevice->emulate_m5 || pdevice->emulate_m6)
+      WRAPPER_LOG(info, "Experimental D3D translation: maintenance5=%d maintenance6=%d",
+                  pdevice->emulate_m5, pdevice->emulate_m6);
    if (!pdevice->base_supported_extensions.KHR_load_store_op_none &&
        !exts->EXT_load_store_op_none)
       exts->KHR_load_store_op_none = false;
@@ -995,6 +1017,19 @@ wrapper_GetPhysicalDeviceProperties2(VkPhysicalDevice physicalDevice,
 
    vk_foreach_struct(prop, pProperties->pNext) {
       switch (prop->sType) {
+      case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_PROPERTIES:
+         if (pdevice->emulate_m5)
+            *(VkPhysicalDeviceMaintenance5Properties *)prop =
+               (VkPhysicalDeviceMaintenance5Properties){.sType = prop->sType, .pNext = prop->pNext};
+         break;
+      case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_6_PROPERTIES:
+         if (pdevice->emulate_m6)
+            *(VkPhysicalDeviceMaintenance6Properties *)prop =
+               (VkPhysicalDeviceMaintenance6Properties){
+                  .sType = prop->sType, .pNext = prop->pNext,
+                  .maxCombinedImageSamplerDescriptorCount = 3,
+               };
+         break;
       case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_PROPERTIES_EXT: {
          VkPhysicalDeviceMapMemoryPlacedPropertiesEXT *placed_prop = (void *)prop;
          uint64_t os_page_size;

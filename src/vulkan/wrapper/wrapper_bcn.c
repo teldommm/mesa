@@ -1758,6 +1758,8 @@ wrapper_BeginCommandBuffer(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
    struct wrapper_device *device = wcb->device;
 
+   wcb->zero_bound = false;
+   wcb->index_limit = UINT64_MAX;
    WRAPPER_TRACE(RENDERING, "vkBeginCommandBuffer cb=%p flags=%#x",
                  (void *)commandBuffer, pBeginInfo->flags);
    /* Beginning resets the command buffer, nothing of it is pending */

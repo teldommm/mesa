@@ -71,6 +71,7 @@ wrapper_files = files(
   'wrapper_log.c',
   'wrapper_physical_device.c',
   'wrapper_pipeline_cache.c',
+  'wrapper_maintenance.c',
 )
 
 libvulkan_wrapper = shared_library(

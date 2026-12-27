@@ -169,6 +169,46 @@ Old flat cache files are left untouched and do not count toward the limit.
 Run `python3 src/vulkan/wrapper/tests/test_stage1.py` from the source root
 for host checks of extension selection, history, pipeline trace and BCn storage.
 
+## Experimental Maintenance5 and Maintenance6 translation
+
+Both switches default to off. This compatibility path targets DXVK and
+vkd3d-proton on the proprietary Qualcomm Vulkan 1.3 driver. It checks the
+real driver before any identity override. Turnip, Vulkan 1.4 drivers and
+other engines retain their original dispatch. A native extension takes
+precedence over translation, even when both switches are set. The extension
+blacklist still applies. Restart the application after changing settings.
+
+For DXVK 2.7 start with `WRAPPER_EMULATE_MAINTENANCE5=1`. For DXVK 3 or
+vkd3d-proton 3.2 enable both switches if the corresponding extensions
+are missing. Use `WRAPPER_LOG_EXTENSIONS=1`, `WRAPPER_LOG_LEVEL=info` and
+`WRAPPER_LOG_FILE=stderr` to compare the native list with the active
+device translation. To disable, unset both switches or set them to zero.
+
+* Maintenance5 requires dynamic rendering support. Buffer usage and pipeline
+  creation flags are translated to the older 32-bit fields. Unsupported
+  high bits fail creation. Inline shader modules are created temporarily
+  and released after the batch. Layout queries use a transient image if
+  needed. Render area granularity is conservatively reported as 1 by 1.
+* Maintenance6 maps descriptor and push commands to the original commands
+  by bind point. Push descriptors and descriptor buffers still require
+  the corresponding driver extensions. Bind status is returned per resource,
+  grouping disjoint planes belonging to one image. Enabling the feature
+  allocates a zeroed 4 MiB index buffer per device. Unsupported dynamic
+  pipeline layouts or failure to allocate that buffer fail device creation.
+* This is a D3D compatibility subset. It does not upgrade the driver to
+  Vulkan 1.4 or add missing formats, new rasterization rules or full
+  robustness semantics. Legacy direct indexed draws are clipped to the
+  bound range, including the zero buffer capacity. Indirect draws cannot
+  enforce a smaller byte range on a legacy index binding. Large or
+  out-of-range draws can render differently. Test on hardware before
+  using the switches in a game profile.
+
+Run `python3 src/vulkan/wrapper/tests/test_maintenance.py` from the source
+root for the host dispatch tests. Set `SANITIZE=1` for ASan and UBSan.
+On a device, test the same scene with each switch separately and together.
+Check startup, indexed geometry, textures, resize, a second launch with a
+warm pipeline cache and any Device Lost report. Compare with native Turnip.
+
 ## Environment variables
 
 | Variable | Meaning |
@@ -198,6 +238,8 @@ for host checks of extension selection, history, pipeline trace and BCn storage.
 | `WRAPPER_SAFE_CREATE_DEVICE` | retry vkCreateDevice with a minimal pNext, retaining WSI timeline and aliased robustness2 features when needed (default on) |
 | `WRAPPER_DEVICE_FAULT` | enable VK_EXT_device_fault reports on device loss |
 | `WRAPPER_EMULATE_BCN` | BCn mode, see above (default 3) |
+| `WRAPPER_EMULATE_MAINTENANCE5` | 1 enables experimental Maintenance5 translation when missing on Qualcomm Vulkan 1.3, default 0 |
+| `WRAPPER_EMULATE_MAINTENANCE6` | 1 enables experimental Maintenance6 translation when missing on Qualcomm Vulkan 1.3, default 0 |
 | `WRAPPER_EMULATE_LOAD_STORE_OP_NONE` | default on. Offer KHR through native EXT when KHR is missing. Set to 0 to disable the alias. Native KHR always takes precedence |
 | `WRAPPER_LOG_EXTENSIONS` | 1 logs real device extensions at initialization, default off |
 | `WRAPPER_TRACE_HISTORY` | 1 enables an in-memory Device Lost history, default off |

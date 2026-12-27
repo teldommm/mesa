@@ -1,0 +1,1125 @@
+diff --git a/src/vulkan/wrapper/README.md b/src/vulkan/wrapper/README.md
+index 907165d..b430660 100644
+--- a/src/vulkan/wrapper/README.md
++++ b/src/vulkan/wrapper/README.md
+@@ -169,6 +169,46 @@ Old flat cache files are left untouched and do not count toward the limit.
+ Run `python3 src/vulkan/wrapper/tests/test_stage1.py` from the source root
+ for host checks of extension selection, history, pipeline trace and BCn storage.
+ 
++## Experimental Maintenance5 and Maintenance6 translation
++
++Both switches default to off. This compatibility path targets DXVK and
++vkd3d-proton on the proprietary Qualcomm Vulkan 1.3 driver. It checks the
++real driver before any identity override. Turnip, Vulkan 1.4 drivers and
++other engines retain their original dispatch. A native extension takes
++precedence over translation, even when both switches are set. The extension
++blacklist still applies. Restart the application after changing settings.
++
++For DXVK 2.7 start with `WRAPPER_EMULATE_MAINTENANCE5=1`. For DXVK 3 or
++vkd3d-proton 3.2 enable both switches if the corresponding extensions
++are missing. Use `WRAPPER_LOG_EXTENSIONS=1`, `WRAPPER_LOG_LEVEL=info` and
++`WRAPPER_LOG_FILE=stderr` to compare the native list with the active
++device translation. To disable, unset both switches or set them to zero.
++
++* Maintenance5 requires dynamic rendering support. Buffer usage and pipeline
++  creation flags are translated to the older 32-bit fields. Unsupported
++  high bits fail creation. Inline shader modules are created temporarily
++  and released after the batch. Layout queries use a transient image if
++  needed. Render area granularity is conservatively reported as 1 by 1.
++* Maintenance6 maps descriptor and push commands to the original commands
++  by bind point. Push descriptors and descriptor buffers still require
++  the corresponding driver extensions. Bind status is returned per resource,
++  grouping disjoint planes belonging to one image. Enabling the feature
++  allocates a zeroed 4 MiB index buffer per device. Unsupported dynamic
++  pipeline layouts or failure to allocate that buffer fail device creation.
++* This is a D3D compatibility subset. It does not upgrade the driver to
++  Vulkan 1.4 or add missing formats, new rasterization rules or full
++  robustness semantics. Legacy direct indexed draws are clipped to the
++  bound range, including the zero buffer capacity. Indirect draws cannot
++  enforce a smaller byte range on a legacy index binding. Large or
++  out-of-range draws can render differently. Test on hardware before
++  using the switches in a game profile.
++
++Run `python3 src/vulkan/wrapper/tests/test_maintenance.py` from the source
++root for the host dispatch tests. Set `SANITIZE=1` for ASan and UBSan.
++On a device, test the same scene with each switch separately and together.
++Check startup, indexed geometry, textures, resize, a second launch with a
++warm pipeline cache and any Device Lost report. Compare with native Turnip.
++
+ ## Environment variables
+ 
+ | Variable | Meaning |
+@@ -198,6 +238,8 @@ for host checks of extension selection, history, pipeline trace and BCn storage.
+ | `WRAPPER_SAFE_CREATE_DEVICE` | retry vkCreateDevice with a minimal pNext, retaining WSI timeline and aliased robustness2 features when needed (default on) |
+ | `WRAPPER_DEVICE_FAULT` | enable VK_EXT_device_fault reports on device loss |
+ | `WRAPPER_EMULATE_BCN` | BCn mode, see above (default 3) |
++| `WRAPPER_EMULATE_MAINTENANCE5` | 1 enables experimental Maintenance5 translation when missing on Qualcomm Vulkan 1.3, default 0 |
++| `WRAPPER_EMULATE_MAINTENANCE6` | 1 enables experimental Maintenance6 translation when missing on Qualcomm Vulkan 1.3, default 0 |
+ | `WRAPPER_EMULATE_LOAD_STORE_OP_NONE` | default on. Offer KHR through native EXT when KHR is missing. Set to 0 to disable the alias. Native KHR always takes precedence |
+ | `WRAPPER_LOG_EXTENSIONS` | 1 logs real device extensions at initialization, default off |
+ | `WRAPPER_TRACE_HISTORY` | 1 enables an in-memory Device Lost history, default off |
+diff --git a/src/vulkan/wrapper/meson.build b/src/vulkan/wrapper/meson.build
+index cd9e6aa..8c09435 100644
+--- a/src/vulkan/wrapper/meson.build
++++ b/src/vulkan/wrapper/meson.build
+@@ -71,6 +71,7 @@ wrapper_files = files(
+   'wrapper_log.c',
+   'wrapper_physical_device.c',
+   'wrapper_pipeline_cache.c',
++  'wrapper_maintenance.c',
+ )
+ 
+ libvulkan_wrapper = shared_library(
+diff --git a/src/vulkan/wrapper/tests/test_maintenance.py b/src/vulkan/wrapper/tests/test_maintenance.py
+new file mode 100644
+index 0000000..cfbb215
+--- /dev/null
++++ b/src/vulkan/wrapper/tests/test_maintenance.py
+@@ -0,0 +1,296 @@
++#!/usr/bin/env python3
++"""Compile the entire translation unit against Vulkan callbacks on the host."""
++import os
++import re
++import subprocess
++import tempfile
++from pathlib import Path
++from test_trace_cache import wrapper, root
++from test_stage1 import section
++
++
++def test_maintenance():
++    source = (wrapper / 'wrapper_maintenance.c').read_text()
++    source = re.sub(r'^#include ".*?"$', '', source, flags=re.M)
++    commands = set(re.findall(r'(?:dispatch_table\.|(?:table|dt)->)([A-Z]\w+)', source))
++    callbacks = set(re.findall(r'wrapper_([A-Z]\w+)\(', source))
++    code = r"""
++#include <vulkan/vulkan.h>
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <assert.h>
++#include <string.h>
++#include <stdio.h>
++#define WRAPPER_LOG(...) ((void)0)
++#define WRAPPER_TRACE(...) ((void)0)
++#define VK_FROM_HANDLE(type, var, h) struct type *var=(struct type *)(h)
++#define wrapper_trace_result(result,name) (result)
++#define vk_find_struct_const(chain,name) find(chain,VK_STRUCTURE_TYPE_##name)
++static const void *find(const void *p, VkStructureType t) {
++   for(const VkBaseInStructure *s=p; s; s=s->pNext)
++      if(s->sType==t) return s;
++   return NULL;
++}
++static size_t vk_structure_type_size_or_zero(const VkBaseInStructure *p) {
++   if (p->sType==VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO)
++      return sizeof(VkExternalMemoryBufferCreateInfo);
++   return 0;
++}
++struct vk_device_dispatch_table {
++"""
++    code += ''.join(f'PFN_vk{x} {x};\n' for x in sorted(commands)) + '};\n'
++    code += ''.join(f'static PFN_vk{x} wrapper_{x};\n' for x in sorted(callbacks))
++    code += r"""
++struct vk_device_extension_table {
++   bool KHR_maintenance5, KHR_maintenance6, KHR_push_descriptor,
++        EXT_descriptor_buffer, KHR_ray_tracing_pipeline,
++        EXT_image_compression_control, EXT_host_image_copy;
++};
++struct physical {
++   bool emulate_m5, emulate_m6;
++   VkPhysicalDeviceMemoryProperties memory_properties;
++   VkPhysicalDeviceProperties2 properties2;
++   VkPhysicalDeviceDriverProperties driver_properties;
++   struct vk_device_extension_table base_supported_extensions;
++};
++struct features {bool maintenance5, maintenance6, dynamicRendering, dynamicPipelineLayout;};
++struct wrapper_device {
++   struct physical *physical;
++   VkDevice dispatch_handle;
++   struct vk_device_dispatch_table dispatch_table;
++   struct {
++      struct vk_device_dispatch_table dispatch_table;
++      struct vk_device_extension_table enabled_extensions;
++      struct features enabled_features;
++   } vk;
++   VkBuffer zero_indices;
++   VkDeviceMemory zero_memory;
++};
++struct wrapper_command_buffer {
++   struct wrapper_device *device;
++   VkCommandBuffer dispatch_handle;
++   bool zero_bound;
++   uint64_t index_limit;
++};
++#define engine_is(name,sub) strstr(name,sub)
++#define debug_get_bool_option(name,def) ((name)[sizeof(name)-2]=='5'?allow5:allow6)
++#define wrapper_apply_device_extension_blacklist(e) ((void)0)
++static unsigned modes(uint32_t version, VkDriverId id, const char *engine_name,
++                      unsigned native, bool allow5, bool allow6) {
++   struct physical physical={0}, *pdevice=&physical;
++   physical.properties2.properties.apiVersion=version;
++   physical.driver_properties.driverID=id;
++   struct vk_device_extension_table visible={.KHR_maintenance5=native&1,.KHR_maintenance6=native&2};
++   struct vk_device_extension_table *exts=&visible;
++   physical.base_supported_extensions=visible;
++   struct features f={.dynamicRendering=true}, *supported_features=&f;
++""" + section('wrapper_physical_device.c','   /* Opt-in translation for D3D',
++              '   if (!pdevice->base_supported_extensions.KHR_load_store_op_none') + r"""
++   return f.maintenance5 | (f.maintenance6 << 1);
++}
++""" + source + r"""
++static int native_calls, binds, set_calls, draws, created, destroyed, image_calls;
++static uint32_t draw_count, draw_first;
++static VkBuffer last_buffer;
++static VkResult bind(VkDevice d,uint32_t n,const VkBindBufferMemoryInfo *infos) {
++   assert(n==1 && !infos->pNext);
++   return ++binds==2 ? VK_ERROR_OUT_OF_DEVICE_MEMORY : VK_SUCCESS;
++}
++static VkResult image_bind(VkDevice d,uint32_t n,const VkBindImageMemoryInfo *infos) {
++   image_calls++;
++   for (unsigned i=0;i<n;i++)
++      assert(!find(infos[i].pNext,VK_STRUCTURE_TYPE_BIND_MEMORY_STATUS));
++   return image_calls==1 ? VK_ERROR_OUT_OF_DEVICE_MEMORY : VK_SUCCESS;
++}
++static void sets(VkCommandBuffer c,VkPipelineBindPoint p,VkPipelineLayout l,
++                 uint32_t first,uint32_t n,const VkDescriptorSet *s,uint32_t off,const uint32_t *o) {
++   assert(first==3 && n==1 && off==1 && *o==42);
++   set_calls |= 1 << p;
++}
++static int pushes, pushes_t, constants_calls, offsets_calls, samplers_calls, layouts;
++static void constants(VkCommandBuffer c,VkPipelineLayout layout,VkShaderStageFlags stages,
++                      uint32_t offset,uint32_t size,const void *values) {
++   assert(stages==VK_SHADER_STAGE_COMPUTE_BIT && offset==8 && size==4 &&
++          *(const uint32_t *)values==42); constants_calls++;
++}
++static void push(VkCommandBuffer c,VkPipelineBindPoint point,VkPipelineLayout layout,
++                 uint32_t set,uint32_t count,const VkWriteDescriptorSet *writes) {
++   assert(point==VK_PIPELINE_BIND_POINT_GRAPHICS && set==1); pushes++;
++}
++static void push_t(VkCommandBuffer c,VkDescriptorUpdateTemplate t,VkPipelineLayout l,
++                   uint32_t set,const void *data) {
++   assert(set==2 && *(const uint32_t *)data==42); pushes_t++;
++}
++static void offsets(VkCommandBuffer c,VkPipelineBindPoint point,VkPipelineLayout l,
++                    uint32_t first,uint32_t count,const uint32_t *indices,const VkDeviceSize *o) {
++   assert(first==2 && count==1 && *indices==42 && *o==128); offsets_calls++;
++}
++static void samplers(VkCommandBuffer c,VkPipelineBindPoint point,VkPipelineLayout l,uint32_t set) {
++   assert(set==3); samplers_calls++;
++}
++static void layout(VkDevice dev,VkImage image,const VkImageSubresource *sub,VkSubresourceLayout *out) {
++   assert(sub->mipLevel==2); out->rowPitch=1024; layouts++;
++}
++static void idx(VkCommandBuffer c,VkBuffer b,VkDeviceSize o,VkIndexType t) {last_buffer=b;}
++static void idx2(VkCommandBuffer c,VkBuffer b,VkDeviceSize o,VkDeviceSize size,VkIndexType t) {
++   native_calls++;last_buffer=b;
++}
++static void draw(VkCommandBuffer c,uint32_t n,uint32_t k,uint32_t first,int32_t v,uint32_t b) {
++   draws++;draw_count=n;draw_first=first;
++}
++static VkResult module(VkDevice d,const VkShaderModuleCreateInfo *ci,
++                       const VkAllocationCallbacks *a,VkShaderModule *out) {
++   *out=(VkShaderModule)(uintptr_t)++created; return VK_SUCCESS;
++}
++static void destroy(VkDevice d,VkShaderModule m,const VkAllocationCallbacks *a) {destroyed++;}
++static VkResult compute(VkDevice d,VkPipelineCache c,uint32_t n,const VkComputePipelineCreateInfo *ci,
++                        const VkAllocationCallbacks *a,VkPipeline *out) {
++   assert(n==1 && ci->flags==2 && !ci->pNext && ci->stage.module && !ci->stage.pNext);
++   *out=(VkPipeline)(uintptr_t)1;return VK_SUCCESS;
++}
++static unsigned char storage[ZERO_BYTES];
++static VkResult buffer(VkDevice d,const VkBufferCreateInfo *ci,const VkAllocationCallbacks *a,VkBuffer *b) {
++   assert(ci->size==ZERO_BYTES); *b=(VkBuffer)(uintptr_t)42; return VK_SUCCESS;
++}
++static void req(VkDevice d,VkBuffer b,VkMemoryRequirements *r) {
++   *r=(VkMemoryRequirements){.memoryTypeBits=1,.size=ZERO_BYTES};
++}
++static VkResult alloc(VkDevice d,const VkMemoryAllocateInfo *a,const VkAllocationCallbacks *c,VkDeviceMemory *m) {
++   *m=(VkDeviceMemory)(uintptr_t)1;return VK_SUCCESS;
++}
++static VkResult bind_one(VkDevice d,VkBuffer b,VkDeviceMemory m,VkDeviceSize o) {return VK_SUCCESS;}
++static VkResult map(VkDevice d,VkDeviceMemory m,VkDeviceSize o,VkDeviceSize n,VkMemoryMapFlags f,void **p) {
++   *p=storage; return VK_SUCCESS;
++}
++static void unmap(VkDevice d,VkDeviceMemory m) {}
++static int cleanups;
++static void free_buf(VkDevice d,VkBuffer b,const VkAllocationCallbacks *a) {cleanups++;}
++static void free_mem(VkDevice d,VkDeviceMemory m,const VkAllocationCallbacks *a) {cleanups++;}
++int main(void) {
++   VkDriverId q=VK_DRIVER_ID_QUALCOMM_PROPRIETARY;
++   for (unsigned native=0;native<4;native++)
++      for (unsigned flags=0;flags<4;flags++)
++         assert(modes(VK_API_VERSION_1_3,q,"DXVK",native,flags&1,flags&2)==(flags&~native));
++   assert(!modes(VK_API_VERSION_1_4,q,"DXVK",0,1,1));
++   assert(!modes(VK_API_VERSION_1_3,VK_DRIVER_ID_MESA_TURNIP,"DXVK",0,1,1));
++   assert(!modes(VK_API_VERSION_1_3,q,"other",0,1,1));
++   assert(modes(VK_API_VERSION_1_3,q,"vkd3d-proton",0,1,1)==3);
++   struct physical p={0};
++   struct wrapper_device d={.physical=&p};
++   VkDevice dev=(VkDevice)&d;
++   struct wrapper_command_buffer w={.device=&d};
++   VkCommandBuffer cb=(VkCommandBuffer)&w;
++   struct vk_device_dispatch_table *t=&d.vk.dispatch_table;
++   d.dispatch_table=(struct vk_device_dispatch_table){
++      .CmdPushConstants=constants,.CmdPushDescriptorSet=push,.CmdPushDescriptorSetWithTemplate=push_t,
++      .CmdSetDescriptorBufferOffsetsEXT=offsets,.CmdBindDescriptorBufferEmbeddedSamplersEXT=samplers,
++      .GetImageSubresourceLayout=layout,
++      .CmdBindIndexBuffer=idx,.CmdBindIndexBuffer2=idx2,.CmdDrawIndexed=draw,
++      .CmdBindDescriptorSets=sets,.BindImageMemory2=image_bind,.DestroyShaderModule=destroy,
++      .CreateBuffer=buffer,.GetBufferMemoryRequirements=req,.AllocateMemory=alloc,
++      .BindBufferMemory=bind_one,.MapMemory=map,.UnmapMemory=unmap,
++      .DestroyBuffer=free_buf,.FreeMemory=free_mem};
++   wrapper_BindBufferMemory2=bind;wrapper_CreateShaderModule=module;
++   wrapper_CreateComputePipelines=compute;
++   d.vk.enabled_extensions.KHR_maintenance5=d.vk.enabled_extensions.KHR_maintenance6=true;
++   t->CmdBindIndexBuffer2=idx2;
++   assert(!wrapper_maintenance_init(&d) && t->CmdBindIndexBuffer2==idx2);
++   p.emulate_m6=true;
++   d.vk.enabled_features.maintenance6=true;
++   d.vk.enabled_extensions.KHR_push_descriptor=true;
++   d.vk.enabled_extensions.EXT_descriptor_buffer=true;
++   p.memory_properties.memoryTypeCount=1;
++   p.memory_properties.memoryTypes[0].propertyFlags=VK_MEMORY_PROPERTY_HOST_COHERENT_BIT|
++      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
++   memset(storage,1,sizeof(storage));
++   assert(!wrapper_maintenance_init(&d) && !storage[0] && !storage[ZERO_BYTES-1]);
++   t->CmdBindIndexBuffer2(cb,VK_NULL_HANDLE,0,VK_WHOLE_SIZE,VK_INDEX_TYPE_UINT32);
++   assert(native_calls==1 && last_buffer==d.zero_indices);
++   t->CmdDrawIndexed(cb,6,1,987,0,0);
++   assert(draw_first==0 && draw_count==6);
++   wrapper_maintenance_finish(&d);
++   assert(cleanups==2);
++   d.zero_memory=NULL;d.zero_indices=NULL;
++   p.emulate_m5=true;
++   assert(!wrapper_maintenance_init(&d));
++   t->CmdBindIndexBuffer2(cb,(VkBuffer)(uintptr_t)2,0,10,VK_INDEX_TYPE_UINT16);
++   t->CmdDrawIndexed(cb,10,1,3,0,0);
++   assert(draw_count==2 && draw_first==3 && native_calls==1);
++   t->CmdDrawIndexed(cb,UINT32_MAX,1,UINT32_MAX,0,0);
++   assert(draws==2);
++   t->CmdBindIndexBuffer(cb,(VkBuffer)(uintptr_t)2,0,VK_INDEX_TYPE_UINT32);
++   t->CmdDrawIndexed(cb,11,1,9,0,0);
++   assert(draw_count==11 && draw_first==9);
++   VkResult results[3];
++   VkBindMemoryStatus st[3];
++   VkBindBufferMemoryInfo bi[3]={0};
++   VkBindImageMemoryInfo ii[3]={0};
++   for (int i=0;i<3;i++) {
++      st[i]=(VkBindMemoryStatus){.sType=VK_STRUCTURE_TYPE_BIND_MEMORY_STATUS,.pResult=&results[i]};
++      bi[i].pNext=ii[i].pNext=&st[i];
++   }
++   assert(t->BindBufferMemory2(dev,3,bi)==VK_ERROR_OUT_OF_DEVICE_MEMORY);
++   assert(!results[0] && results[1]==VK_ERROR_OUT_OF_DEVICE_MEMORY && !results[2]);
++   assert(t->BindImageMemory2(dev,3,ii)==VK_ERROR_OUT_OF_DEVICE_MEMORY);
++   assert(results[0]==VK_ERROR_OUT_OF_DEVICE_MEMORY && !results[1] && !results[2]);
++   uint32_t off=42;
++   VkBindDescriptorSetsInfo sets_info={.stageFlags=VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_COMPUTE_BIT,
++      .firstSet=3,.descriptorSetCount=1,.dynamicOffsetCount=1,.pDynamicOffsets=&off};
++   t->CmdBindDescriptorSets2(cb,&sets_info);
++   assert(set_calls==3);
++   VkPushConstantsInfo pc={.stageFlags=VK_SHADER_STAGE_COMPUTE_BIT,.offset=8,.size=4,.pValues=&off};
++   t->CmdPushConstants2(cb,&pc);
++   VkPushDescriptorSetInfo push_info={.stageFlags=VK_SHADER_STAGE_FRAGMENT_BIT,.set=1};
++   t->CmdPushDescriptorSet2(cb,&push_info);
++   VkPushDescriptorSetWithTemplateInfo template_info={.set=2,.pData=&off};
++   t->CmdPushDescriptorSetWithTemplate2(cb,&template_info);
++   VkDeviceSize offset=128;
++   VkSetDescriptorBufferOffsetsInfoEXT oi={.stageFlags=VK_SHADER_STAGE_ALL,
++      .firstSet=2,.setCount=1,.pBufferIndices=&off,.pOffsets=&offset};
++   t->CmdSetDescriptorBufferOffsets2EXT(cb,&oi);
++   VkBindDescriptorBufferEmbeddedSamplersInfoEXT si={.stageFlags=VK_SHADER_STAGE_ALL,.set=3};
++   t->CmdBindDescriptorBufferEmbeddedSamplers2EXT(cb,&si);
++   assert(constants_calls==1 && pushes==1 && pushes_t==1 && offsets_calls==2 && samplers_calls==2);
++   VkImageSubresource2 sub={.imageSubresource.mipLevel=2};
++   VkSubresourceLayout2 out_layout={.sType=VK_STRUCTURE_TYPE_SUBRESOURCE_LAYOUT_2};
++   t->GetImageSubresourceLayout2(dev,NULL,&sub,&out_layout);
++   assert(layouts==1 && out_layout.subresourceLayout.rowPitch==1024);
++   VkExtent2D extent;
++   t->GetRenderingAreaGranularity(dev,NULL,&extent);
++   assert(extent.width==1 && extent.height==1);
++   VkBufferUsageFlags2CreateInfo usage={.sType=VK_STRUCTURE_TYPE_BUFFER_USAGE_FLAGS_2_CREATE_INFO,.usage=16};
++   VkExternalMemoryBufferCreateInfo ext={.sType=VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
++      .pNext=&usage};
++   const void *chain=&ext;
++   struct scratch *list=NULL;
++   VkBufferUsageFlags flags=0;
++   assert(!lower_usage(&list,&chain,&flags) && flags==16 && chain!=&ext);
++   assert(!((VkBaseInStructure *)chain)->pNext && ext.pNext==&usage);
++   release_copies(&d,list);
++   VkPipelineCreateFlags2CreateInfo flags2={.sType=VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO,.flags=2};
++   VkShaderModuleCreateInfo sm={.sType=VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
++   VkComputePipelineCreateInfo ci[2]={{.pNext=&flags2,.stage={.pNext=&sm}},{0}};
++   VkPipeline out[2];
++   assert(!t->CreateComputePipelines(dev,NULL,1,ci,NULL,out));
++   assert(created==1 && destroyed==1 && !ci[0].stage.module && ci[0].stage.pNext==&sm);
++   VkPipelineCreateFlags2CreateInfo high=flags2;
++   high.flags=1ull<<42;ci[1].pNext=&high;
++   assert(t->CreateComputePipelines(dev,NULL,2,ci,NULL,out)==VK_ERROR_FEATURE_NOT_PRESENT);
++   assert(created==2 && destroyed==2 && !out[0] && !out[1]);
++   wrapper_maintenance_finish(&d);
++   puts("PASS: feature selection, dispatch, index ranges, memory status, descriptors, flags and inline shaders");
++}
++"""
++    with tempfile.TemporaryDirectory() as tmp:
++        exe = Path(tmp) / 'verify'
++        subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu11', '-Wall', '-Werror',
++                        *(['-fsanitize=address,undefined', '-fno-omit-frame-pointer', '-no-pie']
++                          if os.environ.get('SANITIZE') == '1' else []),
++                        '-I'+str(root / 'include'), '-x', 'c', '-', '-o', exe],
++                       input=code, text=True, check=True)
++        subprocess.run([exe], check=True)
++
++
++if __name__ == '__main__':
++    test_maintenance()
+diff --git a/src/vulkan/wrapper/wrapper_bcn.c b/src/vulkan/wrapper/wrapper_bcn.c
+index f5551db..8e1780c 100755
+--- a/src/vulkan/wrapper/wrapper_bcn.c
++++ b/src/vulkan/wrapper/wrapper_bcn.c
+@@ -1758,6 +1758,8 @@ wrapper_BeginCommandBuffer(VkCommandBuffer commandBuffer,
+    VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
+    struct wrapper_device *device = wcb->device;
+ 
++   wcb->zero_bound = false;
++   wcb->index_limit = UINT64_MAX;
+    WRAPPER_TRACE(RENDERING, "vkBeginCommandBuffer cb=%p flags=%#x",
+                  (void *)commandBuffer, pBeginInfo->flags);
+    /* Beginning resets the command buffer, nothing of it is pending */
+diff --git a/src/vulkan/wrapper/wrapper_device.c b/src/vulkan/wrapper/wrapper_device.c
+index fd0aa81..c874c56 100644
+--- a/src/vulkan/wrapper/wrapper_device.c
++++ b/src/vulkan/wrapper/wrapper_device.c
+@@ -205,6 +205,10 @@ process_device_pnext_chain(VkBaseInStructure *create_info,
+ 
+    while (current != NULL) {
+       switch (current->sType) {
++      case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES:
++         UNLINK_UNLESS(!pdevice->emulate_m5, "VkPhysicalDeviceMaintenance5Features");
++      case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_6_FEATURES:
++         UNLINK_UNLESS(!pdevice->emulate_m6, "VkPhysicalDeviceMaintenance6Features");
+       case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT: {
+          VkPhysicalDeviceTransformFeedbackFeaturesEXT *transform_features =
+             (VkPhysicalDeviceTransformFeedbackFeaturesEXT *)current;
+@@ -532,6 +536,12 @@ wrapper_CreateDevice(VkPhysicalDevice physicalDevice,
+       return vk_error(physical_device, result);
+    }
+ 
++   result = wrapper_maintenance_init(device);
++   if (result != VK_SUCCESS) {
++      wrapper_DestroyDevice(wrapper_device_to_handle(device), pAllocator);
++      return result;
++   }
++
+    /* Persistent pipeline cache (WRAPPER_PIPELINE_CACHE); stays off on any
+     * problem, the device doesn't depend on it. */
+    wrapper_pipeline_cache_device_init(device);
+@@ -1166,6 +1176,7 @@ wrapper_DestroyDevice(VkDevice _device, const VkAllocationCallbacks* pAllocator)
+ 
+    /* Needs the driver's device, so before it goes */
+    wrapper_pipeline_cache_device_finish(device);
++   wrapper_maintenance_finish(device);
+ 
+    if (device->dispatch_handle != VK_NULL_HANDLE) {
+       device->dispatch_table.DestroyDevice(device->dispatch_handle,
+diff --git a/src/vulkan/wrapper/wrapper_maintenance.c b/src/vulkan/wrapper/wrapper_maintenance.c
+new file mode 100644
+index 0000000..5b97dc2
+--- /dev/null
++++ b/src/vulkan/wrapper/wrapper_maintenance.c
+@@ -0,0 +1,602 @@
++/* SPDX-License-Identifier: MIT
++ * Optional DXVK/vkd3d translation for Qualcomm Vulkan 1.3. Only replace
++ * entries on the affected device, leaving native core/KHR aliases alone.
++ */
++#include <stdlib.h>
++#include <string.h>
++#include "wrapper_private.h"
++#include "wrapper_entrypoints.h"
++#include "wrapper_log.h"
++#include "vk_enum_to_str.h"
++#include "vk_util.h"
++
++/* One lifetime for all copies and temporary shader modules of a call. */
++struct scratch {
++   struct scratch *next;
++   VkShaderModule module;
++   max_align_t data[];
++};
++
++static void *
++alloc_copy(struct scratch **list, const void *src, size_t count, size_t size)
++{
++   if (count > (SIZE_MAX - sizeof(struct scratch)) / size)
++      return NULL;
++   struct scratch *s = malloc(sizeof(*s) + count * size);
++   if (!s)
++      return NULL;
++   s->next = *list;
++   s->module = VK_NULL_HANDLE;
++   *list = s;
++   return memcpy(s->data, src, count * size);
++}
++
++static void
++release_copies(struct wrapper_device *d, struct scratch *list)
++{
++   while (list) {
++      struct scratch *s = list;
++      list = s->next;
++      if (s->module)
++         d->dispatch_table.DestroyShaderModule(d->dispatch_handle, s->module, NULL);
++      free(s);
++   }
++}
++
++/* Copy only the prefix up to the removed node. Never edit caller memory. */
++static VkResult
++without_node(struct scratch **list, const void **chain, const void *node)
++{
++   const VkBaseInStructure *p = *chain;
++   VkBaseInStructure *prev = NULL;
++   for (; p && p != node; p = p->pNext) {
++      size_t bytes = vk_structure_type_size_or_zero(p);
++      if (!bytes)
++         return VK_ERROR_FEATURE_NOT_PRESENT;
++      VkBaseInStructure *copy = alloc_copy(list, p, 1, bytes);
++      if (!copy)
++         return VK_ERROR_OUT_OF_HOST_MEMORY;
++      if (prev)
++         prev->pNext = copy;
++      else
++         *chain = copy;
++      prev = copy;
++   }
++   if (!p)
++      return VK_ERROR_INITIALIZATION_FAILED;
++   if (prev)
++      prev->pNext = p->pNext;
++   else
++      *chain = p->pNext;
++   return VK_SUCCESS;
++}
++
++static VkResult
++lower_usage(struct scratch **list, const void **chain, VkBufferUsageFlags *usage)
++{
++   const VkBufferUsageFlags2CreateInfo *u =
++      vk_find_struct_const(*chain, BUFFER_USAGE_FLAGS_2_CREATE_INFO);
++   if (!u)
++      return VK_SUCCESS;
++   if (u->usage > UINT32_MAX)
++      return VK_ERROR_FEATURE_NOT_PRESENT;
++   if (usage)
++      *usage = (VkBufferUsageFlags)u->usage;
++   return without_node(list, chain, u);
++}
++
++static VKAPI_ATTR VkResult VKAPI_CALL
++m5_buffer(VkDevice dev, const VkBufferCreateInfo *info,
++          const VkAllocationCallbacks *alloc, VkBuffer *out)
++{
++   VK_FROM_HANDLE(wrapper_device, d, dev);
++   VkBufferCreateInfo ci = *info;
++   struct scratch *list = NULL;
++   VkResult res = lower_usage(&list, &ci.pNext, &ci.usage);
++   if (res == VK_SUCCESS)
++      res = wrapper_CreateBuffer(dev, &ci, alloc, out);
++   release_copies(d, list);
++   return res;
++}
++
++static VKAPI_ATTR VkResult VKAPI_CALL
++m5_view(VkDevice dev, const VkBufferViewCreateInfo *info,
++        const VkAllocationCallbacks *alloc, VkBufferView *out)
++{
++   VK_FROM_HANDLE(wrapper_device, d, dev);
++   VkBufferViewCreateInfo ci = *info;
++   struct scratch *list = NULL;
++   VkResult res = lower_usage(&list, &ci.pNext, NULL);
++   if (res == VK_SUCCESS)
++      res = d->dispatch_table.CreateBufferView(d->dispatch_handle, &ci, alloc, out);
++   release_copies(d, list);
++   return res;
++}
++
++static VKAPI_ATTR void VKAPI_CALL
++m5_requirements(VkDevice dev, const VkDeviceBufferMemoryRequirements *info,
++                VkMemoryRequirements2 *out)
++{
++   VK_FROM_HANDLE(wrapper_device, d, dev);
++   VkBufferCreateInfo ci = *info->pCreateInfo;
++   VkDeviceBufferMemoryRequirements query = *info;
++   query.pCreateInfo = &ci;
++   struct scratch *list = NULL;
++   if (lower_usage(&list, &ci.pNext, &ci.usage) == VK_SUCCESS)
++      d->dispatch_table.GetDeviceBufferMemoryRequirements(d->dispatch_handle, &query, out);
++   else
++      out->memoryRequirements = (VkMemoryRequirements){.alignment = 1};
++   release_copies(d, list);
++}
++
++static VkResult
++lower_flags(struct scratch **list, const void **chain, VkPipelineCreateFlags *flags)
++{
++   const VkPipelineCreateFlags2CreateInfo *f =
++      vk_find_struct_const(*chain, PIPELINE_CREATE_FLAGS_2_CREATE_INFO);
++   if (!f)
++      return VK_SUCCESS;
++   if (f->flags > UINT32_MAX)
++      return VK_ERROR_FEATURE_NOT_PRESENT;
++   *flags = (VkPipelineCreateFlags)f->flags;
++   return without_node(list, chain, f);
++}
++
++static VkResult
++lower_stage(VkDevice dev, struct scratch **list, VkPipelineShaderStageCreateInfo *stage)
++{
++   if (stage->module)
++      return VK_SUCCESS;
++   const VkShaderModuleCreateInfo *module =
++      vk_find_struct_const(stage->pNext, SHADER_MODULE_CREATE_INFO);
++   if (!module)
++      return VK_SUCCESS;
++   VkShaderModuleCreateInfo ci = *module;
++   ci.pNext = NULL;
++   VkResult res = without_node(list, &stage->pNext, module);
++   if (res != VK_SUCCESS)
++      return res;
++   struct scratch *owner = calloc(1, sizeof(*owner));
++   if (!owner)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++   owner->next = *list;
++   *list = owner;
++   res = wrapper_CreateShaderModule(dev, &ci, NULL, &stage->module);
++   if (res == VK_SUCCESS)
++      owner->module = stage->module;
++   return res;
++}
++
++static VKAPI_ATTR VkResult VKAPI_CALL
++m5_graphics(VkDevice dev, VkPipelineCache cache, uint32_t count,
++            const VkGraphicsPipelineCreateInfo *infos,
++            const VkAllocationCallbacks *alloc, VkPipeline *out)
++{
++   VK_FROM_HANDLE(wrapper_device, d, dev);
++   struct scratch *list = NULL;
++   VkGraphicsPipelineCreateInfo *ci = alloc_copy(&list, infos, count, sizeof(*ci));
++   VkResult res = ci ? VK_SUCCESS : VK_ERROR_OUT_OF_HOST_MEMORY;
++   for (uint32_t i = 0; i < count && res == VK_SUCCESS; ++i) {
++      res = lower_flags(&list, &ci[i].pNext, &ci[i].flags);
++      if (res != VK_SUCCESS || !ci[i].stageCount)
++         continue;
++      VkPipelineShaderStageCreateInfo *stages = NULL;
++      for (uint32_t j = 0; j < ci[i].stageCount && res == VK_SUCCESS; ++j) {
++         if (ci[i].pStages[j].module)
++            continue;
++         if (!stages) {
++            stages = alloc_copy(&list, ci[i].pStages, ci[i].stageCount, sizeof(*stages));
++            if (!stages) {
++               res = VK_ERROR_OUT_OF_HOST_MEMORY;
++               break;
++            }
++            ci[i].pStages = stages;
++         }
++         res = lower_stage(dev, &list, &stages[j]);
++      }
++   }
++   if (res == VK_SUCCESS)
++      res = wrapper_CreateGraphicsPipelines(dev, cache, count, ci, alloc, out);
++   else
++      memset(out, 0, count * sizeof(*out));
++   release_copies(d, list);
++   return res;
++}
++
++static VKAPI_ATTR VkResult VKAPI_CALL
++m5_compute(VkDevice dev, VkPipelineCache cache, uint32_t count,
++           const VkComputePipelineCreateInfo *infos,
++           const VkAllocationCallbacks *alloc, VkPipeline *out)
++{
++   VK_FROM_HANDLE(wrapper_device, d, dev);
++   struct scratch *list = NULL;
++   VkComputePipelineCreateInfo *ci = alloc_copy(&list, infos, count, sizeof(*ci));
++   VkResult res = ci ? VK_SUCCESS : VK_ERROR_OUT_OF_HOST_MEMORY;
++   for (uint32_t i = 0; i < count && res == VK_SUCCESS; ++i) {
++      res = lower_flags(&list, &ci[i].pNext, &ci[i].flags);
++      if (res == VK_SUCCESS)
++         res = lower_stage(dev, &list, &ci[i].stage);
++   }
++   if (res == VK_SUCCESS)
++      res = wrapper_CreateComputePipelines(dev, cache, count, ci, alloc, out);
++   else
++      memset(out, 0, count * sizeof(*out));
++   release_copies(d, list);
++   return res;
++}
++
++static VKAPI_ATTR void VKAPI_CALL
++m5_granularity(VkDevice dev, const VkRenderingAreaInfo *info, VkExtent2D *out)
++{
++   *out = (VkExtent2D){1, 1};
++}
++
++static VKAPI_ATTR void VKAPI_CALL
++m5_layout(VkDevice dev, VkImage image, const VkImageSubresource2 *sub,
++          VkSubresourceLayout2 *out)
++{
++   VK_FROM_HANDLE(wrapper_device, d, dev);
++   if (d->dispatch_table.GetImageSubresourceLayout2EXT &&
++       (d->vk.enabled_extensions.EXT_image_compression_control ||
++        d->vk.enabled_extensions.EXT_host_image_copy))
++      d->dispatch_table.GetImageSubresourceLayout2EXT(d->dispatch_handle, image, sub, out);
++   else
++      d->dispatch_table.GetImageSubresourceLayout(d->dispatch_handle, image,
++                                                   &sub->imageSubresource,
++                                                   &out->subresourceLayout);
++}
++
++static VKAPI_ATTR void VKAPI_CALL
++m5_device_layout(VkDevice dev, const VkDeviceImageSubresourceInfo *info,
++                 VkSubresourceLayout2 *out)
++{
++   VkImage image;
++   VkResult res = wrapper_CreateImage(dev, info->pCreateInfo, NULL, &image);
++   if (res == VK_SUCCESS) {
++      m5_layout(dev, image, info->pSubresource, out);
++      wrapper_DestroyImage(dev, image, NULL);
++   } else {
++      out->subresourceLayout = (VkSubresourceLayout){0};
++      WRAPPER_LOG(error, "Temporary layout query image failed (%d)", res);
++   }
++}
++
++/* Split only batches with per-bind status. Preserve the existing buffer
++ * bookkeeping and never forward VkBindMemoryStatus to an older ICD. */
++static VKAPI_ATTR VkResult VKAPI_CALL
++m6_bind_buffers(VkDevice dev, uint32_t count, const VkBindBufferMemoryInfo *infos)
++{
++   VK_FROM_HANDLE(wrapper_device, d, dev);
++   uint32_t first = 0;
++   while (first < count && !vk_find_struct_const(infos[first].pNext, BIND_MEMORY_STATUS))
++      first++;
++   if (first == count)
++      return wrapper_BindBufferMemory2(dev, count, infos);
++
++   VkResult result = VK_SUCCESS;
++   for (uint32_t i = 0; i < count; ++i) {
++      VkBindBufferMemoryInfo info = infos[i];
++      const VkBindMemoryStatus *status = vk_find_struct_const(info.pNext, BIND_MEMORY_STATUS);
++      struct scratch *list = NULL;
++      VkResult res = status ? without_node(&list, &info.pNext, status) : VK_SUCCESS;
++      if (res == VK_SUCCESS)
++         res = wrapper_BindBufferMemory2(dev, 1, &info);
++      release_copies(d, list);
++      if (status)
++         *status->pResult = res;
++      if (res != VK_SUCCESS && (result == VK_SUCCESS || res == VK_ERROR_DEVICE_LOST))
++         result = res;
++   }
++   return wrapper_trace_result(result, "vkBindBufferMemory2");
++}
++
++static VKAPI_ATTR VkResult VKAPI_CALL
++m6_bind_images(VkDevice dev, uint32_t count, const VkBindImageMemoryInfo *infos)
++{
++   VK_FROM_HANDLE(wrapper_device, d, dev);
++   uint32_t first = 0;
++   while (first < count && !vk_find_struct_const(infos[first].pNext, BIND_MEMORY_STATUS))
++      first++;
++   if (first == count)
++      return d->dispatch_table.BindImageMemory2(d->dispatch_handle, count, infos);
++
++   /* Disjoint images must bind all planes together, even if interleaved. */
++   VkResult result = VK_SUCCESS;
++   for (uint32_t i = 0; i < count; ++i) {
++      const bool planar = vk_find_struct_const(infos[i].pNext, BIND_IMAGE_PLANE_MEMORY_INFO);
++      if (planar) {
++         bool seen = false;
++         for (uint32_t j = 0; j < i; ++j)
++            seen |= infos[j].image == infos[i].image;
++         if (seen)
++            continue;
++      }
++      VkBindImageMemoryInfo group[4];
++      const VkBindMemoryStatus *status[4];
++      struct scratch *list = NULL;
++      VkResult res = VK_SUCCESS;
++      uint32_t n = 0;
++      for (uint32_t j = i; j < (planar ? count : i + 1); ++j) {
++         if (infos[j].image != infos[i].image)
++            continue;
++         if (n == 4) {
++            res = VK_ERROR_FEATURE_NOT_PRESENT;
++            break;
++         }
++         group[n] = infos[j];
++         status[n] = vk_find_struct_const(infos[j].pNext, BIND_MEMORY_STATUS);
++         if (status[n] && res == VK_SUCCESS)
++            res = without_node(&list, &group[n].pNext, status[n]);
++         n++;
++      }
++      if (res == VK_SUCCESS)
++         res = d->dispatch_table.BindImageMemory2(d->dispatch_handle, n, group);
++      release_copies(d, list);
++      for (uint32_t j = 0; j < n; ++j)
++         if (status[j])
++            *status[j]->pResult = res;
++      if (res != VK_SUCCESS && (result == VK_SUCCESS || res == VK_ERROR_DEVICE_LOST))
++         result = res;
++   }
++   return wrapper_trace_result(result, "vkBindImageMemory2");
++}
++
++static unsigned
++stage_points(VkShaderStageFlags stages, bool ray, VkPipelineBindPoint points[3])
++{
++   unsigned n = 0;
++   if (stages & (VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_TASK_BIT_EXT |
++                 VK_SHADER_STAGE_MESH_BIT_EXT))
++      points[n++] = VK_PIPELINE_BIND_POINT_GRAPHICS;
++   if (stages & VK_SHADER_STAGE_COMPUTE_BIT)
++      points[n++] = VK_PIPELINE_BIND_POINT_COMPUTE;
++   if (ray && (stages & (VK_SHADER_STAGE_RAYGEN_BIT_KHR | VK_SHADER_STAGE_MISS_BIT_KHR |
++                         VK_SHADER_STAGE_ANY_HIT_BIT_KHR | VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR |
++                         VK_SHADER_STAGE_INTERSECTION_BIT_KHR | VK_SHADER_STAGE_CALLABLE_BIT_KHR)))
++      points[n++] = VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR;
++   return n;
++}
++
++#define M6_POINTS(w, info) \
++   VkPipelineBindPoint points[3]; \
++   unsigned n = stage_points(info->stageFlags, \
++      w->device->vk.enabled_extensions.KHR_ray_tracing_pipeline, points); \
++   for (unsigned i = 0; i < n; ++i)
++
++static VKAPI_ATTR void VKAPI_CALL
++m6_sets(VkCommandBuffer cb, const VkBindDescriptorSetsInfo *info)
++{
++   VK_FROM_HANDLE(wrapper_command_buffer, w, cb);
++   M6_POINTS(w, info)
++      w->device->dispatch_table.CmdBindDescriptorSets(
++         w->dispatch_handle, points[i], info->layout, info->firstSet,
++         info->descriptorSetCount, info->pDescriptorSets,
++         info->dynamicOffsetCount, info->pDynamicOffsets);
++}
++
++static VKAPI_ATTR void VKAPI_CALL
++m6_constants(VkCommandBuffer cb, const VkPushConstantsInfo *info)
++{
++   VK_FROM_HANDLE(wrapper_command_buffer, w, cb);
++   w->device->dispatch_table.CmdPushConstants(w->dispatch_handle, info->layout,
++      info->stageFlags, info->offset, info->size, info->pValues);
++}
++
++static VKAPI_ATTR void VKAPI_CALL
++m6_push(VkCommandBuffer cb, const VkPushDescriptorSetInfo *info)
++{
++   VK_FROM_HANDLE(wrapper_command_buffer, w, cb);
++   M6_POINTS(w, info)
++      w->device->dispatch_table.CmdPushDescriptorSet(w->dispatch_handle, points[i],
++         info->layout, info->set, info->descriptorWriteCount, info->pDescriptorWrites);
++}
++
++static VKAPI_ATTR void VKAPI_CALL
++m6_template(VkCommandBuffer cb, const VkPushDescriptorSetWithTemplateInfo *info)
++{
++   VK_FROM_HANDLE(wrapper_command_buffer, w, cb);
++   w->device->dispatch_table.CmdPushDescriptorSetWithTemplate(
++      w->dispatch_handle, info->descriptorUpdateTemplate, info->layout, info->set, info->pData);
++}
++
++static VKAPI_ATTR void VKAPI_CALL
++m6_offsets(VkCommandBuffer cb, const VkSetDescriptorBufferOffsetsInfoEXT *info)
++{
++   VK_FROM_HANDLE(wrapper_command_buffer, w, cb);
++   M6_POINTS(w, info)
++      w->device->dispatch_table.CmdSetDescriptorBufferOffsetsEXT(w->dispatch_handle,
++         points[i], info->layout, info->firstSet, info->setCount,
++         info->pBufferIndices, info->pOffsets);
++}
++
++static VKAPI_ATTR void VKAPI_CALL
++m6_samplers(VkCommandBuffer cb, const VkBindDescriptorBufferEmbeddedSamplersInfoEXT *info)
++{
++   VK_FROM_HANDLE(wrapper_command_buffer, w, cb);
++   M6_POINTS(w, info)
++      w->device->dispatch_table.CmdBindDescriptorBufferEmbeddedSamplersEXT(
++         w->dispatch_handle, points[i], info->layout, info->set);
++}
++#undef M6_POINTS
++
++/* Legacy index binding has no size parameter. Track explicit ranges for
++ * direct draws. Indirect arguments live in GPU memory and cannot be clamped
++ * at record time. A null binding uses a device-owned zero-filled buffer. */
++#define ZERO_BYTES (4u * 1024u * 1024u)
++
++static VkResult
++make_zero_buffer(struct wrapper_device *d)
++{
++   const struct vk_device_dispatch_table *dt = &d->dispatch_table;
++   VkDevice dev = d->dispatch_handle;
++   const VkBufferCreateInfo ci = {
++      .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
++      .size = ZERO_BYTES, .usage = VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
++   };
++   VkBuffer buffer;
++   VkResult res = dt->CreateBuffer(dev, &ci, NULL, &buffer);
++   if (res != VK_SUCCESS)
++      return res;
++   d->zero_indices = buffer;
++   VkMemoryRequirements req;
++   dt->GetBufferMemoryRequirements(dev, buffer, &req);
++   const VkPhysicalDeviceMemoryProperties *mp = &d->physical->memory_properties;
++   uint32_t type = 0;
++   while (type < mp->memoryTypeCount &&
++          (!(req.memoryTypeBits & (1u << type)) ||
++           !(mp->memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)))
++      ++type;
++   if (type == mp->memoryTypeCount)
++      return VK_ERROR_FEATURE_NOT_PRESENT;
++   const VkMemoryAllocateInfo ai = {
++      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
++      .allocationSize = req.size, .memoryTypeIndex = type,
++   };
++   VkDeviceMemory memory;
++   res = dt->AllocateMemory(dev, &ai, NULL, &memory);
++   if (res != VK_SUCCESS)
++      return res;
++   d->zero_memory = memory;
++   res = dt->BindBufferMemory(dev, buffer, memory, 0);
++   if (res != VK_SUCCESS)
++      return res;
++   void *data;
++   res = dt->MapMemory(dev, memory, 0, VK_WHOLE_SIZE, 0, &data);
++   if (res != VK_SUCCESS)
++      return res;
++   memset(data, 0, ZERO_BYTES);
++   if (!(mp->memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
++      const VkMappedMemoryRange range = {
++         .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
++         .memory = memory, .size = VK_WHOLE_SIZE,
++      };
++      res = dt->FlushMappedMemoryRanges(dev, 1, &range);
++   }
++   dt->UnmapMemory(dev, memory);
++   return res;
++}
++
++static VKAPI_ATTR void VKAPI_CALL
++bind_index2(VkCommandBuffer cb, VkBuffer buffer, VkDeviceSize offset,
++            VkDeviceSize size, VkIndexType type)
++{
++   VK_FROM_HANDLE(wrapper_command_buffer, w, cb);
++   struct wrapper_device *d = w->device;
++   w->zero_bound = !buffer && d->zero_indices;
++   w->index_limit = UINT64_MAX;
++   if (w->zero_bound) {
++      buffer = d->zero_indices;
++      offset = 0;
++      size = ZERO_BYTES;
++   }
++   if (!d->physical->emulate_m5) {
++      d->dispatch_table.CmdBindIndexBuffer2(w->dispatch_handle, buffer, offset, size, type);
++   } else {
++      d->dispatch_table.CmdBindIndexBuffer(w->dispatch_handle, buffer, offset, type);
++   }
++   if (size != VK_WHOLE_SIZE && (w->zero_bound || d->physical->emulate_m5)) {
++      unsigned stride = type == VK_INDEX_TYPE_UINT32 ? 4 : type == VK_INDEX_TYPE_UINT16 ? 2 : 1;
++      w->index_limit = size / stride;
++   }
++}
++
++static VKAPI_ATTR void VKAPI_CALL
++bind_index(VkCommandBuffer cb, VkBuffer buffer, VkDeviceSize offset, VkIndexType type)
++{
++   VK_FROM_HANDLE(wrapper_command_buffer, w, cb);
++   if (!buffer && w->device->zero_indices) {
++      w->zero_bound = true;
++      unsigned stride = type == VK_INDEX_TYPE_UINT32 ? 4 : type == VK_INDEX_TYPE_UINT16 ? 2 : 1;
++      w->index_limit = ZERO_BYTES / stride;
++      buffer = w->device->zero_indices;
++      offset = 0;
++   } else {
++      w->zero_bound = false;
++      w->index_limit = UINT64_MAX;
++   }
++   w->device->dispatch_table.CmdBindIndexBuffer(w->dispatch_handle, buffer, offset, type);
++}
++
++static VKAPI_ATTR void VKAPI_CALL
++draw_indexed(VkCommandBuffer cb, uint32_t count, uint32_t instances,
++             uint32_t first, int32_t vertex, uint32_t base)
++{
++   VK_FROM_HANDLE(wrapper_command_buffer, w, cb);
++   if (w->zero_bound)
++      first = 0;
++   if ((uint64_t)first + count > w->index_limit) {
++      WRAPPER_TRACE(RENDERING, "index range clamped first=%u count=%u", first, count);
++      if (first >= w->index_limit)
++         return;
++      count = (uint32_t)(w->index_limit - first);
++   }
++   WRAPPER_TRACE(RENDERING, "vkCmdDrawIndexed cb=%p count=%u", (void *)cb, count);
++   w->device->dispatch_table.CmdDrawIndexed(w->dispatch_handle, count, instances,
++                                             first, vertex, base);
++}
++
++VkResult
++wrapper_maintenance_init(struct wrapper_device *d)
++{
++   const bool m5 = d->physical->emulate_m5 && d->vk.enabled_extensions.KHR_maintenance5;
++   const bool m6 = d->physical->emulate_m6 && d->vk.enabled_extensions.KHR_maintenance6;
++   if (!m5 && !m6)
++      return VK_SUCCESS;
++   struct vk_device_dispatch_table *table = &d->vk.dispatch_table;
++   const struct vk_device_extension_table *ext = &d->vk.enabled_extensions;
++   const struct vk_device_dispatch_table *dt = &d->dispatch_table;
++   if (m5) {
++      table->CreateBuffer = m5_buffer;
++      table->CreateBufferView = m5_view;
++      table->GetDeviceBufferMemoryRequirements = m5_requirements;
++      table->CreateGraphicsPipelines = m5_graphics;
++      table->CreateComputePipelines = m5_compute;
++      table->GetRenderingAreaGranularity = m5_granularity;
++      table->GetImageSubresourceLayout2 = m5_layout;
++      table->GetDeviceImageSubresourceLayout = m5_device_layout;
++   }
++   if (m6) {
++      if (d->vk.enabled_features.dynamicPipelineLayout)
++         return VK_ERROR_FEATURE_NOT_PRESENT;
++      if (d->vk.enabled_features.maintenance6) {
++         VkResult res = make_zero_buffer(d);
++         if (res != VK_SUCCESS)
++            return res;
++      }
++      table->BindBufferMemory2 = m6_bind_buffers;
++      table->BindImageMemory2 = m6_bind_images;
++      table->CmdBindDescriptorSets2 = m6_sets;
++      table->CmdPushConstants2 = m6_constants;
++      if (ext->KHR_push_descriptor) {
++         if (!dt->CmdPushDescriptorSet || !dt->CmdPushDescriptorSetWithTemplate)
++            return VK_ERROR_FEATURE_NOT_PRESENT;
++         table->CmdPushDescriptorSet2 = m6_push;
++         table->CmdPushDescriptorSetWithTemplate2 = m6_template;
++      }
++      if (ext->EXT_descriptor_buffer) {
++         if (!dt->CmdSetDescriptorBufferOffsetsEXT ||
++             !dt->CmdBindDescriptorBufferEmbeddedSamplersEXT)
++            return VK_ERROR_FEATURE_NOT_PRESENT;
++         table->CmdSetDescriptorBufferOffsets2EXT = m6_offsets;
++         table->CmdBindDescriptorBufferEmbeddedSamplers2EXT = m6_samplers;
++      }
++   }
++   if (ext->KHR_maintenance5) {
++      if (!m5 && !dt->CmdBindIndexBuffer2)
++         return VK_ERROR_FEATURE_NOT_PRESENT;
++      table->CmdBindIndexBuffer2 = bind_index2;
++   }
++   table->CmdBindIndexBuffer = bind_index;
++   table->CmdDrawIndexed = draw_indexed;
++   WRAPPER_LOG(info, "Device translation active: maintenance5=%d maintenance6=%d", m5, m6);
++   return VK_SUCCESS;
++}
++
++void
++wrapper_maintenance_finish(struct wrapper_device *d)
++{
++   if (d->zero_indices)
++      d->dispatch_table.DestroyBuffer(d->dispatch_handle, d->zero_indices, NULL);
++   if (d->zero_memory)
++      d->dispatch_table.FreeMemory(d->dispatch_handle, d->zero_memory, NULL);
++}
+diff --git a/src/vulkan/wrapper/wrapper_physical_device.c b/src/vulkan/wrapper/wrapper_physical_device.c
+index 6eac513..6ace69c 100644
+--- a/src/vulkan/wrapper/wrapper_physical_device.c
++++ b/src/vulkan/wrapper/wrapper_physical_device.c
+@@ -750,7 +750,29 @@ wrapper_physical_device_init(struct wrapper_instance *instance,
+    struct vk_device_extension_table *wsi_exts = &pdevice->vk.supported_extensions;
+    struct vk_device_extension_table visible_extensions = *wsi_exts;
+    struct vk_device_extension_table *exts = &visible_extensions;
++   /* Opt-in translation for D3D clients on the Android Qualcomm ICD.
++    * Never infer a missing extension from the application's spoofed identity. */
++   const uint32_t api = pdevice->properties2.properties.apiVersion;
++   if (pdevice->driver_properties.driverID == VK_DRIVER_ID_QUALCOMM_PROPRIETARY &&
++       api >= VK_API_VERSION_1_3 && api < VK_API_VERSION_1_4 &&
++       (engine_is(engine_name, "DXVK") || engine_is(engine_name, "vkd3d") ||
++        engine_is(engine_name, "VKD3D"))) {
++      pdevice->emulate_m5 = !pdevice->base_supported_extensions.KHR_maintenance5 &&
++         supported_features->dynamicRendering &&
++         debug_get_bool_option("WRAPPER_EMULATE_MAINTENANCE5", false);
++      pdevice->emulate_m6 = !pdevice->base_supported_extensions.KHR_maintenance6 &&
++         debug_get_bool_option("WRAPPER_EMULATE_MAINTENANCE6", false);
++      exts->KHR_maintenance5 |= pdevice->emulate_m5;
++      exts->KHR_maintenance6 |= pdevice->emulate_m6;
++   }
+    wrapper_apply_device_extension_blacklist(exts);
++   pdevice->emulate_m5 &= exts->KHR_maintenance5;
++   pdevice->emulate_m6 &= exts->KHR_maintenance6;
++   supported_features->maintenance5 |= pdevice->emulate_m5;
++   supported_features->maintenance6 |= pdevice->emulate_m6;
++   if (pdevice->emulate_m5 || pdevice->emulate_m6)
++      WRAPPER_LOG(info, "Experimental D3D translation: maintenance5=%d maintenance6=%d",
++                  pdevice->emulate_m5, pdevice->emulate_m6);
+    if (!pdevice->base_supported_extensions.KHR_load_store_op_none &&
+        !exts->EXT_load_store_op_none)
+       exts->KHR_load_store_op_none = false;
+@@ -995,6 +1017,19 @@ wrapper_GetPhysicalDeviceProperties2(VkPhysicalDevice physicalDevice,
+ 
+    vk_foreach_struct(prop, pProperties->pNext) {
+       switch (prop->sType) {
++      case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_PROPERTIES:
++         if (pdevice->emulate_m5)
++            *(VkPhysicalDeviceMaintenance5Properties *)prop =
++               (VkPhysicalDeviceMaintenance5Properties){.sType = prop->sType, .pNext = prop->pNext};
++         break;
++      case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_6_PROPERTIES:
++         if (pdevice->emulate_m6)
++            *(VkPhysicalDeviceMaintenance6Properties *)prop =
++               (VkPhysicalDeviceMaintenance6Properties){
++                  .sType = prop->sType, .pNext = prop->pNext,
++                  .maxCombinedImageSamplerDescriptorCount = 3,
++               };
++         break;
+       case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_PROPERTIES_EXT: {
+          VkPhysicalDeviceMapMemoryPlacedPropertiesEXT *placed_prop = (void *)prop;
+          uint64_t os_page_size;
+diff --git a/src/vulkan/wrapper/wrapper_private.h b/src/vulkan/wrapper/wrapper_private.h
+index 45c7748..1338eb5 100644
+--- a/src/vulkan/wrapper/wrapper_private.h
++++ b/src/vulkan/wrapper/wrapper_private.h
+@@ -110,6 +110,7 @@ struct wrapper_physical_device {
+    struct wrapper_instance *instance;
+    /* What the underlying driver really supports */
+    struct vk_features base_supported_features;
++   bool emulate_m5, emulate_m6;
+    struct vk_device_extension_table base_supported_extensions;
+    uint32_t extension_versions[VK_DEVICE_EXTENSION_COUNT];
+    struct vk_physical_device_dispatch_table dispatch_table;
+@@ -171,6 +172,8 @@ struct wrapper_device {
+    struct vk_device vk;
+ 
+    VkDevice dispatch_handle;
++   VkBuffer zero_indices;
++   VkDeviceMemory zero_memory;
+    simple_mtx_t resource_mutex;
+    struct list_head command_buffer_list;
+    struct list_head device_memory_list;
+@@ -220,6 +223,8 @@ struct wrapper_command_buffer {
+    struct list_head link;
+    VkCommandPool pool;
+    VkCommandBuffer dispatch_handle;
++   bool zero_bound;
++   uint64_t index_limit; /* UINT64_MAX when the driver handles bounds */
+ 
+    /* Staging buffers with decompressed BCn data recorded into this command
+     * buffer (struct wrapper_bcn_staging); released when the command buffer
+@@ -276,6 +281,9 @@ wrapper_bcn_track_map(struct wrapper_device *device, VkDeviceMemory memory,
+ void
+ wrapper_bcn_untrack_map(struct wrapper_device *device, VkDeviceMemory memory);
+ 
++VkResult wrapper_maintenance_init(struct wrapper_device *device);
++void wrapper_maintenance_finish(struct wrapper_device *device);
++
+ /* wrapper_pipeline_cache.c */
+ struct wrapper_pipeline_cache_state;
+ 

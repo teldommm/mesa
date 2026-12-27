@@ -110,6 +110,7 @@ struct wrapper_physical_device {
    struct wrapper_instance *instance;
    /* What the underlying driver really supports */
    struct vk_features base_supported_features;
+   bool emulate_m5, emulate_m6;
    struct vk_device_extension_table base_supported_extensions;
    uint32_t extension_versions[VK_DEVICE_EXTENSION_COUNT];
    struct vk_physical_device_dispatch_table dispatch_table;
@@ -171,6 +172,8 @@ struct wrapper_device {
    struct vk_device vk;
 
    VkDevice dispatch_handle;
+   VkBuffer zero_indices;
+   VkDeviceMemory zero_memory;
    simple_mtx_t resource_mutex;
    struct list_head command_buffer_list;
    struct list_head device_memory_list;
@@ -220,6 +223,8 @@ struct wrapper_command_buffer {
    struct list_head link;
    VkCommandPool pool;
    VkCommandBuffer dispatch_handle;
+   bool zero_bound;
+   uint64_t index_limit; /* UINT64_MAX when the driver handles bounds */
 
    /* Staging buffers with decompressed BCn data recorded into this command
     * buffer (struct wrapper_bcn_staging); released when the command buffer
@@ -275,6 +280,9 @@ wrapper_bcn_track_map(struct wrapper_device *device, VkDeviceMemory memory,
 
 void
 wrapper_bcn_untrack_map(struct wrapper_device *device, VkDeviceMemory memory);
+
+VkResult wrapper_maintenance_init(struct wrapper_device *device);
+void wrapper_maintenance_finish(struct wrapper_device *device);
 
 /* wrapper_pipeline_cache.c */
 struct wrapper_pipeline_cache_state;

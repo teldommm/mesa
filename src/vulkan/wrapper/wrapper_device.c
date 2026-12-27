@@ -205,6 +205,10 @@ process_device_pnext_chain(VkBaseInStructure *create_info,
 
    while (current != NULL) {
       switch (current->sType) {
+      case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES:
+         UNLINK_UNLESS(!pdevice->emulate_m5, "VkPhysicalDeviceMaintenance5Features");
+      case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_6_FEATURES:
+         UNLINK_UNLESS(!pdevice->emulate_m6, "VkPhysicalDeviceMaintenance6Features");
       case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT: {
          VkPhysicalDeviceTransformFeedbackFeaturesEXT *transform_features =
             (VkPhysicalDeviceTransformFeedbackFeaturesEXT *)current;
@@ -530,6 +534,12 @@ wrapper_CreateDevice(VkPhysicalDevice physicalDevice,
    if (result != VK_SUCCESS) {
       wrapper_DestroyDevice(wrapper_device_to_handle(device), pAllocator);
       return vk_error(physical_device, result);
+   }
+
+   result = wrapper_maintenance_init(device);
+   if (result != VK_SUCCESS) {
+      wrapper_DestroyDevice(wrapper_device_to_handle(device), pAllocator);
+      return result;
    }
 
    /* Persistent pipeline cache (WRAPPER_PIPELINE_CACHE); stays off on any
@@ -1166,6 +1176,7 @@ wrapper_DestroyDevice(VkDevice _device, const VkAllocationCallbacks* pAllocator)
 
    /* Needs the driver's device, so before it goes */
    wrapper_pipeline_cache_device_finish(device);
+   wrapper_maintenance_finish(device);
 
    if (device->dispatch_handle != VK_NULL_HANDLE) {
       device->dispatch_table.DestroyDevice(device->dispatch_handle,
