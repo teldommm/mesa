@@ -27,6 +27,9 @@
 #include "util/perf/cpu_trace.h"
 #include "vk_object.h"
 #include "vk_sync.h"
+#ifdef VK_WSI_ANDROID_AHB
+#include <android/hardware_buffer.h>
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -95,7 +98,7 @@ struct wsi_image_info {
    VkImageCompressionControlEXT img_compr_ctrl;
    VkColorSpaceKHR color_space;
 #ifdef VK_WSI_ANDROID_AHB
-   struct AHardwareBuffer_Desc *ahardware_buffer_desc;
+   AHardwareBuffer_Desc ahardware_buffer_desc;
 #endif
 
    enum wsi_image_type image_type;

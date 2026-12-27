@@ -712,6 +712,7 @@ wrapper_QueueSubmit(VkQueue _queue, uint32_t submitCount,
    if (command_buffers != stack_command_buffers)
       free(command_buffers);
 
+   WRAPPER_TRACE(RENDERING, "vkQueueSubmit count=%u result=%d", submitCount, result);
    return result;
 }
 
@@ -828,6 +829,7 @@ wrapper_QueueSubmit2(VkQueue _queue, uint32_t submitCount,
       result = wrapper_queue_submit2_emulated(queue, submitCount, pSubmits, fence);
       if (result == VK_ERROR_DEVICE_LOST)
          wrapper_log_device_fault(queue->device);
+      WRAPPER_TRACE(RENDERING, "vkQueueSubmit2 count=%u result=%d", submitCount, result);
       return result;
    }
 
@@ -875,6 +877,7 @@ wrapper_QueueSubmit2(VkQueue _queue, uint32_t submitCount,
    if (command_buffers != stack_command_buffers)
       free(command_buffers);
 
+   WRAPPER_TRACE(RENDERING, "vkQueueSubmit2 count=%u result=%d", submitCount, result);
    return result;
 }
 

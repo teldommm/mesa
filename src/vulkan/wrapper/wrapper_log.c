@@ -1,4 +1,6 @@
 #include <errno.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <stdarg.h>
@@ -137,6 +139,8 @@ write_to_logfile(const char *fmt, const char *level, ...)
 {
    static FILE *wrapper_log_file = NULL;
    static int open_failed;
+   static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+   pthread_mutex_lock(&lock);
 
    if (!wrapper_log_file && !open_failed) {
       const char *filename = getenv("WRAPPER_LOG_FILE");
@@ -161,8 +165,10 @@ write_to_logfile(const char *fmt, const char *level, ...)
          open_failed = 1;
    }
 
-   if (!wrapper_log_file)
+   if (!wrapper_log_file) {
+      pthread_mutex_unlock(&lock);
       return;
+   }
 
    va_list va_args;
    va_start(va_args, level);
@@ -171,15 +177,52 @@ write_to_logfile(const char *fmt, const char *level, ...)
    fprintf(wrapper_log_file, "\n");
    fflush(wrapper_log_file);
    va_end(va_args);
+   pthread_mutex_unlock(&lock);
 }
 
-void
-init_wrapper_logging(void)
+unsigned wrapper_trace_mask;
+static atomic_uint trace_remaining;
+
+int
+wrapper_trace_take(void)
+{
+   unsigned n = atomic_load_explicit(&trace_remaining, memory_order_relaxed);
+   while (n) {
+      if (atomic_compare_exchange_weak_explicit(&trace_remaining, &n, n - 1,
+                                                memory_order_relaxed,
+                                                memory_order_relaxed))
+         return 1;
+   }
+   return 0;
+}
+
+static void
+init_logging_once(void)
 {
    parse_wrapper_debug_str(getenv("WRAPPER_LOG_LEVEL"));
-
-   /* Only touch the storage when some logging was actually requested. */
-   if (!wrapper_log_mask)
+   const char *trace = getenv("WRAPPER_TRACE");
+   while (trace && *trace) {
+      size_t len = strcspn(trace, ",");
+      if ((len == 1 && *trace == '1') || (len == 3 && !strncmp(trace, "all", len)))
+         wrapper_trace_mask = WRAPPER_TRACE_RENDERING | WRAPPER_TRACE_PIPELINES;
+      else if (len == 9 && !strncmp(trace, "rendering", len))
+         wrapper_trace_mask |= WRAPPER_TRACE_RENDERING;
+      else if (len == 9 && !strncmp(trace, "pipelines", len))
+         wrapper_trace_mask |= WRAPPER_TRACE_PIPELINES;
+      trace += len;
+      if (*trace)
+         trace++;
+   }
+   if (wrapper_trace_mask) {
+      const char *limit = getenv("WRAPPER_TRACE_LINES");
+      char *end;
+      long n = limit ? strtol(limit, &end, 10) : 300;
+      if (limit && (end == limit || *end || n <= 0))
+         wrapper_trace_mask = 0;
+      else
+         atomic_store(&trace_remaining, n > 100000 ? 100000 : (unsigned)n);
+   }
+   if (!wrapper_log_mask && !wrapper_trace_mask)
       return;
 
    create_folder(WRAPPER_DIR);
@@ -188,6 +231,13 @@ init_wrapper_logging(void)
       create_folder(WRAPPER_SHADER_LOG_PATH);
    if (wrapper_log_mask & WRAPPER_LOG_VALIDATION)
       create_folder(WRAPPER_VALIDATION_LOG_PATH);
+}
+
+void
+init_wrapper_logging(void)
+{
+   static pthread_once_t once = PTHREAD_ONCE_INIT;
+   pthread_once(&once, init_logging_once);
 }
 
 void

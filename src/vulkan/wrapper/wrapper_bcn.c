@@ -798,6 +798,8 @@ wrapper_CreateImage(VkDevice _device,
 {
    VK_FROM_HANDLE(wrapper_device, device, _device);
    VkResult result = bcn_create_image(_device, pCreateInfo, pAllocator, pImage);
+   WRAPPER_TRACE(RENDERING, "vkCreateImage %ux%u format=%d result=%d",
+                 pCreateInfo->extent.width, pCreateInfo->extent.height, pCreateInfo->format, result);
    if (result == VK_SUCCESS) {
       const VkExternalMemoryImageCreateInfo *ext =
          vk_find_struct_const(pCreateInfo->pNext, EXTERNAL_MEMORY_IMAGE_CREATE_INFO);
@@ -1791,6 +1793,8 @@ wrapper_BeginCommandBuffer(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
    struct wrapper_device *device = wcb->device;
 
+   WRAPPER_TRACE(RENDERING, "vkBeginCommandBuffer cb=%p flags=%#x",
+                 (void *)commandBuffer, pBeginInfo->flags);
    /* Beginning resets the command buffer, nothing of it is pending */
    if (wcb->on_staging_list) {
       simple_mtx_lock(&device->resource_mutex);

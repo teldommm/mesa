@@ -637,6 +637,9 @@ wrapper_AllocateMemory(VkDevice _device,
 
    VkResult result = wrapper_allocate_memory(_device, pAllocateInfo,
                                              pAllocator, pMemory);
+   WRAPPER_TRACE(RENDERING, "vkAllocateMemory size=%llu type=%u result=%d",
+                 (unsigned long long)pAllocateInfo->allocationSize,
+                 pAllocateInfo->memoryTypeIndex, result);
    if (result == VK_SUCCESS && device->budget_table)
       wrapper_budget_track(device, pAllocateInfo, *pMemory);
 

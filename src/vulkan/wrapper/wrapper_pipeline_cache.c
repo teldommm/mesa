@@ -25,13 +25,12 @@
  *    WRAPPER_PIPELINE_CACHE_SAVE_INTERVAL), at least every
  *    WRAPPER_PIPELINE_CACHE_SAVE_FORCE while pipelines keep
  *    coming and when the device goes away.  A process that is killed keeps what was saved, which is why the
- *    saving does not wait for the exit.  A save only happens when the
- *    driver's data grew.
+ *    saving does not wait for the exit.  Snapshots are compared by size and content.
  *
  * One file per (game, vendor, device, driver version, pipelineCacheUUID),
  * written with a header of the wrapper's own (size and hash of the
  * data) next to the driver's, through a temporary file that is synced before
- * the rename.  A truncated or damaged file is deleted, never given to the
+ * the rename.  A truncated or damaged file is ignored, never given to the
  * driver.  The identity in the key and in the checks is the real driver's, not
  * the one the application sees (WRAPPER_VENDOR_ID and friends).
  *
@@ -115,6 +114,8 @@ struct wpc_entry {
    bool dirty;                         /* mtx: pipelines made since the last save */
    VkPipelineCache cache;              /* mtx */
    size_t saved_size;                  /* save_mtx: size of the data last saved or loaded */
+   uint64_t saved_hash;                /* save_mtx */
+   ino_t file_inode;                   /* save_mtx: detect replacement by another device */
    bool too_big_logged;                /* save_mtx */
    char path[WPC_PATH_MAX];            /* set while RESERVED, constant while ACTIVE */
 };
@@ -243,14 +244,18 @@ wpc_vk_header_matches(const VkPhysicalDeviceProperties *props,
 }
 
 /* Returns the buffer to free (the file contents), with the driver's data in
- * *data / *data_size.  NULL: no usable file (a bad one is deleted). */
+ * *data / *data_size.  NULL: no usable file. */
 static uint8_t *
 wpc_load_file(const struct wrapper_pipeline_cache_state *st, const char *path,
-              const uint8_t **data, size_t *data_size)
+              const uint8_t **data, size_t *data_size, uint64_t *hash, ino_t *inode)
 {
    const VkPhysicalDeviceProperties *props = wpc_props(st);
    struct wpc_file_header h;
-   struct stat sb;
+   struct stat sb = {0};
+   *data = NULL;
+   *data_size = 0;
+   *inode = 0;
+   *hash = 0;
    uint8_t *buf = NULL;
    bool ok = false;
 
@@ -258,8 +263,12 @@ wpc_load_file(const struct wrapper_pipeline_cache_state *st, const char *path,
    if (fd < 0)
       return NULL;
 
-   if (fstat(fd, &sb) == 0 && S_ISREG(sb.st_mode) &&
-       (uint64_t)sb.st_size > sizeof(h) &&
+   if (fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode)) {
+      close(fd);
+      return NULL;
+   }
+   *inode = sb.st_ino;
+   if (sb.st_size > (off_t)sizeof(h) && (uint64_t)sb.st_size <= SIZE_MAX &&
        (uint64_t)sb.st_size <= sizeof(h) + st->max_bytes) {
       const size_t total = sb.st_size;
       buf = malloc(total);
@@ -276,6 +285,7 @@ wpc_load_file(const struct wrapper_pipeline_cache_state *st, const char *path,
               h.data_hash == XXH64(payload, payload_size, 0) &&
               wpc_vk_header_matches(props, payload, payload_size);
          if (ok) {
+            *hash = h.data_hash;
             *data = payload;
             *data_size = payload_size;
          }
@@ -290,9 +300,8 @@ wpc_load_file(const struct wrapper_pipeline_cache_state *st, const char *path,
                      path, (long long)sb.st_size,
                      (unsigned long long)st->max_bytes);
       else
-         WRAPPER_LOG(info, "Pipeline cache: dropping unusable file %s", path);
+         WRAPPER_LOG(info, "Pipeline cache: ignoring unusable file %s", path);
       free(buf);
-      unlink(path);
       return NULL;
    }
    return buf;
@@ -300,7 +309,7 @@ wpc_load_file(const struct wrapper_pipeline_cache_state *st, const char *path,
 
 static bool
 wpc_write_file(const struct wrapper_pipeline_cache_state *st, const char *path,
-               const void *data, size_t size)
+               const void *data, size_t size, uint64_t hash)
 {
    const VkPhysicalDeviceProperties *props = wpc_props(st);
    struct wpc_file_header h;
@@ -314,7 +323,7 @@ wpc_write_file(const struct wrapper_pipeline_cache_state *st, const char *path,
    h.driver_version = props->driverVersion;
    memcpy(h.uuid, props->pipelineCacheUUID, VK_UUID_SIZE);
    h.data_size = size;
-   h.data_hash = XXH64(data, size, 0);
+   h.data_hash = hash;
 
    snprintf(tmp, sizeof(tmp), "%s.XXXXXX", path);
    int fd = mkstemp(tmp);
@@ -327,8 +336,11 @@ wpc_write_file(const struct wrapper_pipeline_cache_state *st, const char *path,
       ok = false;
    if (ok && rename(tmp, path) != 0)
       ok = false;
-   if (!ok)
+   if (!ok) {
+      int err = errno;
       unlink(tmp);
+      errno = err;
+   }
    return ok;
 }
 
@@ -381,8 +393,7 @@ wpc_cleanup_temp_files(const struct wrapper_pipeline_cache_state *st)
 /* ------------------------------------------------------------------------ */
 
 /* Takes the exclusive turn (no pipeline creation inside the driver) around
- * vkGetPipelineCacheData.  Called with save_mtx held.  Returns the data to
- * free, NULL when there's nothing (new) to save. */
+ * vkGetPipelineCacheData.  Called with save_mtx held.  The caller restores dirty on failure. */
 static void *
 wpc_snapshot(struct wrapper_pipeline_cache_state *st, struct wpc_entry *e,
              size_t *out_size)
@@ -398,30 +409,34 @@ wpc_snapshot(struct wrapper_pipeline_cache_state *st, struct wpc_entry *e,
    e->dirty = false;
    pthread_mutex_unlock(&st->mtx);
 
-   VkResult res = device->dispatch_table.GetPipelineCacheData(
-      device->dispatch_handle, e->cache, &size, NULL);
-   if (res == VK_SUCCESS && size > e->saved_size) {
+   for (unsigned attempt = 0; attempt < 3; attempt++) {
+      VkResult res = device->dispatch_table.GetPipelineCacheData(
+         device->dispatch_handle, e->cache, &size, NULL);
+      if (res == VK_INCOMPLETE)
+         continue;
+      if (res != VK_SUCCESS || !size)
+         break;
       if (size > st->max_bytes) {
-         if (!e->too_big_logged) {
-            WRAPPER_LOG(info, "Pipeline cache: %zu bytes is over the limit "
-                        "(WRAPPER_PIPELINE_CACHE_MAX_SIZE), not saving %s",
+         if (!e->too_big_logged)
+            WRAPPER_LOG(info, "Pipeline cache: %zu bytes exceeds the limit for %s",
                         size, e->path);
-            e->too_big_logged = true;
-         }
-      } else {
-         buf = malloc(size);
-         if (buf) {
-            size_t got = size;
-            res = device->dispatch_table.GetPipelineCacheData(
-               device->dispatch_handle, e->cache, &got, buf);
-            if (res == VK_SUCCESS) {
-               size = got;
-            } else {
-               free(buf);
-               buf = NULL;
-            }
-         }
+         e->too_big_logged = true;
+         break;
       }
+      buf = malloc(size);
+      if (!buf)
+         break;
+      size_t got = size;
+      res = device->dispatch_table.GetPipelineCacheData(
+         device->dispatch_handle, e->cache, &got, buf);
+      if (res == VK_SUCCESS && got && got <= size) {
+         size = got;
+         break;
+      }
+      free(buf);
+      buf = NULL;
+      if (res != VK_INCOMPLETE)
+         break;
    }
 
    pthread_mutex_lock(&st->mtx);
@@ -434,39 +449,56 @@ wpc_snapshot(struct wrapper_pipeline_cache_state *st, struct wpc_entry *e,
 }
 
 /* Called with save_mtx held */
-static void
+static bool
 wpc_save_entry(struct wrapper_pipeline_cache_state *st, struct wpc_entry *e)
 {
    size_t size;
    void *blob = wpc_snapshot(st, e, &size);
+   bool ok = false;
 
-   if (!blob)
-      return;
-
-   struct stat sb;
-   if (stat(e->path, &sb) == 0 && S_ISREG(sb.st_mode) &&
-       (uint64_t)sb.st_size >= sizeof(struct wpc_file_header) + size) {
-      /* Another device of the process (or an earlier run) already saved at
-       * least as much: never replace a bigger file with a smaller one */
-      WRAPPER_LOG(info, "Pipeline cache: %s already holds %lld bytes, not "
-                  "replacing it with %zu", e->path, (long long)sb.st_size, size);
-      e->saved_size = size;
+   if (!blob) {
+      if (size <= st->max_bytes)
+         WRAPPER_LOG(error, "Pipeline cache: snapshot failed for %s", e->path);
    } else if (!wpc_vk_header_matches(wpc_props(st), blob, size)) {
-      WRAPPER_LOG(error, "Pipeline cache: the driver's data has an unexpected "
-                  "header, not saving %s", e->path);
-   } else if (wpc_write_file(st, e->path, blob, size)) {
-      e->saved_size = size;
-      WRAPPER_LOG(info, "Pipeline cache: saved %zu bytes to %s", size, e->path);
+      WRAPPER_LOG(error, "Pipeline cache: invalid driver header for %s", e->path);
    } else {
-      WRAPPER_LOG(error, "Pipeline cache: failed to write %s (errno %d)",
-                  e->path, errno);
+      const uint64_t hash = XXH64(blob, size, 0);
+      struct stat sb;
+      const bool exists = stat(e->path, &sb) == 0 && S_ISREG(sb.st_mode);
+      if (exists && sb.st_ino != e->file_inode &&
+          (uint64_t)sb.st_size > sizeof(struct wpc_file_header) + size) {
+         /* A concurrent writer published a larger cache since we loaded. */
+         WRAPPER_LOG(info, "Pipeline cache: preserving larger file %s", e->path);
+         ok = true;
+      } else if (exists && size == e->saved_size && hash == e->saved_hash &&
+          (uint64_t)sb.st_size == sizeof(struct wpc_file_header) + size) {
+         ok = true;
+      } else if (wpc_write_file(st, e->path, blob, size, hash)) {
+         e->file_inode = stat(e->path, &sb) == 0 ? sb.st_ino : 0;
+         e->saved_size = size;
+         e->saved_hash = hash;
+         ok = true;
+         WRAPPER_LOG(info, "Pipeline cache: saved %zu bytes to %s", size, e->path);
+      } else {
+         WRAPPER_LOG(error, "Pipeline cache: failed to write %s (errno %d)",
+                     e->path, errno);
+      }
    }
    free(blob);
+   /* Never clear dirty after I/O: new pipelines may have been created
+    * since the snapshot released the driver gate. */
+   if (!ok) {
+      pthread_mutex_lock(&st->mtx);
+      e->dirty = true;
+      pthread_mutex_unlock(&st->mtx);
+   }
+   return ok;
 }
 
-static void
+static bool
 wpc_save_all(struct wrapper_pipeline_cache_state *st)
 {
+   bool ok = true;
    pthread_mutex_lock(&st->save_mtx);
 
    for (unsigned i = 0; i < WPC_NUM_ENTRIES; i++) {
@@ -477,7 +509,7 @@ wpc_save_all(struct wrapper_pipeline_cache_state *st)
       pthread_mutex_unlock(&st->mtx);
 
       if (want)
-         wpc_save_entry(st, e);
+         ok &= wpc_save_entry(st, e);
    }
 
    pthread_mutex_lock(&st->mtx);
@@ -486,6 +518,7 @@ wpc_save_all(struct wrapper_pipeline_cache_state *st)
    pthread_mutex_unlock(&st->mtx);
 
    pthread_mutex_unlock(&st->save_mtx);
+   return ok;
 }
 
 /* Returns true when the launcher asked for a save that wasn't answered yet */
@@ -507,19 +540,19 @@ wpc_request_pending(struct wrapper_pipeline_cache_state *st, char *token,
    return strcmp(token, st->request_token) != 0;
 }
 
-static void
+static bool
 wpc_answer_request(struct wrapper_pipeline_cache_state *st, const char *token)
 {
    char done[WPC_PATH_MAX + 16];
-
-   snprintf(st->request_token, sizeof(st->request_token), "%s", token);
    snprintf(done, sizeof(done), "%s.done", st->request_path);
    int fd = open(done, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0660);
-   if (fd >= 0) {
-      if (write(fd, token, strlen(token)) < 0)
-         WRAPPER_LOG(error, "Pipeline cache: can't answer the save request");
-      close(fd);
-   }
+   if (fd < 0)
+      return false;
+   bool ok = wpc_write_all(fd, token, strlen(token));
+   if (close(fd) != 0 || !ok)
+      return false;
+   snprintf(st->request_token, sizeof(st->request_token), "%s", token);
+   return true;
 }
 
 static void
@@ -543,6 +576,7 @@ static void *
 wpc_thread_main(void *arg)
 {
    struct wrapper_pipeline_cache_state *st = arg;
+   int64_t retry_ns = 0;
 
    for (;;) {
       os_time_sleep(WPC_POLL_US);
@@ -570,10 +604,13 @@ wpc_thread_main(void *arg)
          break;
 
       char token[sizeof(st->request_token)];
-      if (wpc_request_pending(st, token, sizeof(token))) {
+      if (os_time_get_nano() >= retry_ns &&
+          wpc_request_pending(st, token, sizeof(token))) {
          WRAPPER_LOG(info, "Pipeline cache: save requested by the launcher");
-         wpc_save_all(st);
-         wpc_answer_request(st, token);
+         if (!wpc_save_all(st) || !wpc_answer_request(st, token)) {
+            WRAPPER_LOG(error, "Pipeline cache: failed save request, retrying");
+            retry_ns = os_time_get_nano() + 1000000000LL;
+         }
       } else if (due) {
          wpc_save_all(st);
       }
@@ -605,8 +642,6 @@ wpc_start_thread_locked(struct wrapper_pipeline_cache_state *st)
 static pthread_mutex_t wpc_live_mtx = PTHREAD_MUTEX_INITIALIZER;
 static struct wrapper_pipeline_cache_state *wpc_live[WPC_MAX_LIVE];
 static bool wpc_atexit_registered;
-
-static void wpc_save_all(struct wrapper_pipeline_cache_state *st);
 
 void
 wrapper_pipeline_cache_atexit(void)
@@ -665,7 +700,9 @@ wpc_create_entry_cache(struct wrapper_pipeline_cache_state *st, unsigned index,
    const uint8_t *data = NULL;
    size_t data_size = 0;
 
-   uint8_t *file = wpc_load_file(st, e->path, &data, &data_size);
+   uint64_t hash;
+   uint8_t *file = wpc_load_file(st, e->path, &data, &data_size, &hash,
+                                 &e->file_inode);
    if (file) {
       info.initialDataSize = data_size;
       info.pInitialData = data;
@@ -677,12 +714,18 @@ wpc_create_entry_cache(struct wrapper_pipeline_cache_state *st, unsigned index,
       /* The driver refused the data (a driver update that kept its UUID) */
       WRAPPER_LOG(info, "Pipeline cache: the driver refused %s (res %d)",
                   e->path, res);
-      unlink(e->path);
+      data_size = 0;
       free(file);
       file = NULL;
       info = *app_info;
       res = device->dispatch_table.CreatePipelineCache(
          device->dispatch_handle, &info, alloc, out_cache);
+   }
+   /* Initialize the baseline before publishing the entry to the worker. */
+   if (res == VK_SUCCESS) {
+      e->saved_size = data_size;
+      e->saved_hash = data_size ? hash : 0;
+      e->too_big_logged = false;
    }
    free(file);
 
@@ -702,12 +745,6 @@ wpc_create_entry_cache(struct wrapper_pipeline_cache_state *st, unsigned index,
    if (!st->save_on_exit_only || st->request_path[0])
       wpc_start_thread_locked(st);
    pthread_mutex_unlock(&st->mtx);
-
-   /* saved_size is only used under save_mtx */
-   pthread_mutex_lock(&st->save_mtx);
-   e->saved_size = data_size;
-   e->too_big_logged = false;
-   pthread_mutex_unlock(&st->save_mtx);
 
    return VK_SUCCESS;
 }
@@ -761,7 +798,7 @@ wrapper_pipeline_cache_device_init(struct wrapper_device *device)
    const char *dir = getenv("WRAPPER_PIPELINE_CACHE_PATH");
    if (!dir || !*dir)
       dir = getenv("WRAPPER_CACHE_PATH");
-   if (!dir || !*dir || strlen(dir) >= WPC_PATH_MAX - 128) {
+   if (!dir || !*dir || strlen(dir) >= WPC_PATH_MAX - 160) {
       WRAPPER_LOG(info, "Pipeline cache: WRAPPER_PIPELINE_CACHE_PATH / "
                   "WRAPPER_CACHE_PATH not set, disabled");
       return VK_SUCCESS;
@@ -1027,19 +1064,21 @@ wrapper_CreateGraphicsPipelines(VkDevice _device, VkPipelineCache pipelineCache,
    VK_FROM_HANDLE(wrapper_device, device, _device);
    struct wrapper_pipeline_cache_state *st = device->pipeline_cache;
 
-   if (!st) {
-      return device->dispatch_table.CreateGraphicsPipelines(
-         device->dispatch_handle, pipelineCache, createInfoCount, pCreateInfos,
-         pAllocator, pPipelines);
+   if (st) {
+      pipelineCache = wpc_resolve_cache(st, pipelineCache);
+      wpc_begin_use(st);
    }
-
-   pipelineCache = wpc_resolve_cache(st, pipelineCache);
-
-   wpc_begin_use(st);
    VkResult res = device->dispatch_table.CreateGraphicsPipelines(
       device->dispatch_handle, pipelineCache, createInfoCount, pCreateInfos,
       pAllocator, pPipelines);
-   wpc_end_use(st, pipelineCache, res == VK_SUCCESS);
+   if (st) {
+      bool changed = res == VK_SUCCESS;
+      for (uint32_t i = 0; !changed && i < createInfoCount; ++i)
+         changed = pPipelines[i] != VK_NULL_HANDLE;
+      wpc_end_use(st, pipelineCache, changed);
+   }
+   WRAPPER_TRACE(PIPELINES, "vkCreateGraphicsPipelines count=%u result=%d",
+                 createInfoCount, res);
    return res;
 }
 
@@ -1053,18 +1092,20 @@ wrapper_CreateComputePipelines(VkDevice _device, VkPipelineCache pipelineCache,
    VK_FROM_HANDLE(wrapper_device, device, _device);
    struct wrapper_pipeline_cache_state *st = device->pipeline_cache;
 
-   if (!st) {
-      return device->dispatch_table.CreateComputePipelines(
-         device->dispatch_handle, pipelineCache, createInfoCount, pCreateInfos,
-         pAllocator, pPipelines);
+   if (st) {
+      pipelineCache = wpc_resolve_cache(st, pipelineCache);
+      wpc_begin_use(st);
    }
-
-   pipelineCache = wpc_resolve_cache(st, pipelineCache);
-
-   wpc_begin_use(st);
    VkResult res = device->dispatch_table.CreateComputePipelines(
       device->dispatch_handle, pipelineCache, createInfoCount, pCreateInfos,
       pAllocator, pPipelines);
-   wpc_end_use(st, pipelineCache, res == VK_SUCCESS);
+   if (st) {
+      bool changed = res == VK_SUCCESS;
+      for (uint32_t i = 0; !changed && i < createInfoCount; ++i)
+         changed = pPipelines[i] != VK_NULL_HANDLE;
+      wpc_end_use(st, pipelineCache, changed);
+   }
+   WRAPPER_TRACE(PIPELINES, "vkCreateComputePipelines count=%u result=%d",
+                 createInfoCount, res);
    return res;
 }

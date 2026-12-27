@@ -25,6 +25,7 @@ def test_wrapper():
     memory = section(src / 'wrapper/wrapper_device_memory.c',
                      'static VkExternalMemoryHandleTypeFlags\ndedicated_handle_types',
                      'static VkResult\nwrapper_allocate_memory(')
+    create = section(wsi / 'wsi_common.c', 'VkResult\nwsi_create_image(', '\n/**')
     code = r"""
 #include <assert.h>
 #include <stdlib.h>
@@ -61,6 +62,8 @@ struct wsi_device {
    PFN_vkGetImageMemoryRequirements GetImageMemoryRequirements;
 };
 struct wsi_image {
+   int dma_buf_fd;
+   struct {int fd;} explicit_sync[1];
    VkImage image; VkDeviceMemory memory;
    struct {VkImage image; VkDeviceMemory memory;} blit;
    AHardwareBuffer *ahardware_buffer;
@@ -69,7 +72,9 @@ struct wsi_image {
 struct wsi_swapchain;
 struct wsi_image_info {
    VkImageCreateInfo create; int image_type;
-   AHardwareBuffer_Desc *ahardware_buffer_desc;
+   bool explicit_sync;
+   VkResult (*finish_create)(const struct wsi_swapchain *,const struct wsi_image_info *,struct wsi_image *);
+   AHardwareBuffer_Desc ahardware_buffer_desc;
    VkResult (*create_mem)(const struct wsi_swapchain *,const struct wsi_image_info *,struct wsi_image *);
 };
 struct wsi_swapchain {
@@ -81,7 +86,7 @@ struct x11_swapchain {struct wsi_swapchain base; struct {struct wsi_image base;}
 static unsigned wsi_select_device_memory_type(const struct wsi_device *w,unsigned b){return 0;}
 static void wsi_configure_image_blit_image(const struct wsi_swapchain *c,struct wsi_image_info *i){}
 static void wsi_destroy_image_info(const struct wsi_swapchain *c,struct wsi_image_info *i){
-   free(i->ahardware_buffer_desc); i->ahardware_buffer_desc=NULL;
+   i->ahardware_buffer_desc=(AHardwareBuffer_Desc){0};
 }
 static VkResult wsi_configure_image(const struct wsi_swapchain *c,
    const VkSwapchainCreateInfoKHR *s,unsigned handles,struct wsi_image_info *i) {
@@ -95,7 +100,8 @@ static int live, probes, attempts, importable, failures;
 static VkResult failure;
 static char modes[8];
 static VkResult props(VkDevice d,const struct AHardwareBuffer *a,VkAndroidHardwareBufferPropertiesANDROID *p){
-   p->memoryTypeBits=1;return VK_SUCCESS;
+   ((VkAndroidHardwareBufferFormatPropertiesANDROID*)p->pNext)->externalFormat=1;
+   p->allocationSize=4096;p->memoryTypeBits=1;return VK_SUCCESS;
 }
 static VkResult query(VkPhysicalDevice d,const VkPhysicalDeviceImageFormatInfo2 *q,
                       VkImageFormatProperties2 *out) {
@@ -117,8 +123,8 @@ static VkResult wsi_swapchain_init(const struct wsi_device *w,struct wsi_swapcha
    *c=(struct wsi_swapchain){.wsi=w};
    c->blit.type=wsi_get_android_blit_type(w,p,d);
    VkResult r=wsi_configure_android_image(c,s,p,&c->image_info);
-   AHardwareBuffer_Desc *desc=c->image_info.ahardware_buffer_desc;
-   if(desc) assert(desc->width==s->imageExtent.width && desc->height==s->imageExtent.height);
+   AHardwareBuffer_Desc *desc=&c->image_info.ahardware_buffer_desc;
+   if(!r) assert(desc->width==s->imageExtent.width && desc->height==s->imageExtent.height);
    modes[attempts++]=r?'P':c->blit.type?'B':(desc->usage&AHARDWAREBUFFER_USAGE_VENDOR_0)?'U':'D';
    if(r)wsi_destroy_image_info(c,&c->image_info);
    return r;
@@ -153,6 +159,33 @@ static void run(const char *expected,int auto_blit,int force,int ubwc,int can_im
    }
    assert(!live);
 }
+#define VK_WSI_ANDROID_AHB 1
+#define WSI_ES_COUNT 1
+#define wsi_create_image real_create_image
+#define wsi_destroy_image mock_destroy_image
+static int buffers, images, imports, binds;
+static void mock_destroy_image(const struct wsi_swapchain *c,struct wsi_image *img){
+   if(img->ahardware_buffer)buffers--;
+}
+int AHardwareBuffer_allocate(const AHardwareBuffer_Desc *d,AHardwareBuffer **out){
+   buffers++;*out=(AHardwareBuffer *)(uintptr_t)1;return 0;
+}
+static VkResult create_image(VkDevice d,const VkImageCreateInfo *i,
+                             const VkAllocationCallbacks *a,VkImage *out){
+   assert(!(i->flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT));
+   images++;*out=(VkImage)(uintptr_t)42;return VK_SUCCESS;
+}
+static VkResult allocate(VkDevice d,const VkMemoryAllocateInfo *i,
+                         const VkAllocationCallbacks *a,VkDeviceMemory *out){
+   const VkImportAndroidHardwareBufferInfoANDROID *imp=i->pNext;
+   const VkMemoryDedicatedAllocateInfo *ded=imp->pNext;
+   assert(imp->buffer && ded->image==(VkImage)(uintptr_t)42 && i->allocationSize==4096);
+   imports++;*out=(VkDeviceMemory)(uintptr_t)2;return VK_SUCCESS;
+}
+static VkResult bind(VkDevice d,VkImage img,VkDeviceMemory m,VkDeviceSize offset){
+   assert(img && m);binds++;return VK_SUCCESS;
+}
+""" + create + r"""
 int main(void){
    VkResult oom=VK_ERROR_OUT_OF_DEVICE_MEMORY;
    run("D",1,0,0,1,0,0,0,1280);
@@ -184,7 +217,17 @@ int main(void){
    w.memory_props.memoryTypeCount=1;
    w.memory_props.memoryTypes[0].propertyFlags=VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
    assert(wsi_get_ahardware_buffer_properties(&c,&image,&ap,&fp)==VK_SUCCESS);
-   puts("PASS: 12 swapchain cases, 4 dedicated memory checks, 2 AHB memory checks");
+   w.CreateImage=create_image;w.AllocateMemory=allocate;w.BindImageMemory=bind;
+   c.image_info.create.flags=VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+   c.image_info.image_type=WSI_IMAGE_TYPE_ANDROID;
+   c.image_info.create_mem=wsi_create_ahardware_buffer_image_mem;
+   assert(real_create_image(&c,&c.image_info,&image)==VK_SUCCESS);
+   assert(buffers==1 && images==1 && imports==1 && binds==1);
+   mock_destroy_image(&c,&image);
+   w.memory_props.memoryTypeCount=0;
+   assert(real_create_image(&c,&c.image_info,&image)==VK_ERROR_INVALID_EXTERNAL_HANDLE);
+   assert(!buffers && images==1 && imports==1 && binds==1);
+   puts("PASS: single direct image, failed import cleanup, 12 swapchain cases, 4 dedicated memory checks, 2 AHB memory checks");
 }
 """
     with tempfile.TemporaryDirectory() as tmp:

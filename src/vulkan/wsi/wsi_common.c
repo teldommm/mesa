@@ -920,12 +920,6 @@ wsi_destroy_image_info(const struct wsi_swapchain *chain,
       vk_free(&chain->alloc, info->modifier_props);
       info->modifier_props = NULL;
    }
-#ifdef VK_WSI_ANDROID_AHB
-   if (info->ahardware_buffer_desc != NULL) {
-      vk_free(&chain->alloc, info->ahardware_buffer_desc);
-      info->ahardware_buffer_desc = NULL;
-   }
-#endif
 }
 
 VkResult
@@ -944,24 +938,30 @@ wsi_create_image(const struct wsi_swapchain *chain,
       image->explicit_sync[i].fd = -1;
 #endif
 
+   bool create_image = true;
 #ifdef VK_WSI_ANDROID_AHB
-   if (info->ahardware_buffer_desc != NULL &&
-       AHardwareBuffer_allocate(info->ahardware_buffer_desc,
-                                &image->ahardware_buffer) != 0) {
-      mesa_loge("wsi: failed to allocate %ux%u AHardwareBuffer (format %u)",
-                info->ahardware_buffer_desc->width,
-                info->ahardware_buffer_desc->height,
-                info->ahardware_buffer_desc->format);
-      image->ahardware_buffer = NULL;
-      result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
-      goto fail;
+   if (info->image_type == WSI_IMAGE_TYPE_ANDROID) {
+      const AHardwareBuffer_Desc *desc = &info->ahardware_buffer_desc;
+      AHardwareBuffer *buffer = NULL;
+      if (AHardwareBuffer_allocate(desc, &buffer) != 0 || !buffer) {
+         mesa_loge("wsi: failed to allocate %ux%u AHardwareBuffer (format %u)",
+                   desc->width, desc->height, desc->format);
+         result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+         goto fail;
+      }
+      image->ahardware_buffer = buffer;
+      /* Direct import creates the image in create_mem after querying gralloc.
+       * Blit still needs a separate render target. */
+      create_image = chain->blit.type != WSI_SWAPCHAIN_NO_BLIT;
    }
 #endif
 
-   result = wsi->CreateImage(chain->device, &info->create,
-                             &chain->alloc, &image->image);
-   if (result != VK_SUCCESS)
-      goto fail;
+   if (create_image) {
+      result = wsi->CreateImage(chain->device, &info->create,
+                                &chain->alloc, &image->image);
+      if (result != VK_SUCCESS)
+         goto fail;
+   }
 
    result = info->create_mem(chain, info, image);
    if (result != VK_SUCCESS)

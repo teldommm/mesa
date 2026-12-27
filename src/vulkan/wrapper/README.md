@@ -122,6 +122,22 @@ Run `python3 src/vulkan/wrapper/tests/test_ahb_fallback.py` from the source
 root for the host mock checks. Verify presentation, colors and resize on a
 device with both manual modes and automatic fallback before release.
 
+Direct AHB and UBWC query the buffer before creating one Vulkan image.
+Blit uses a separate render target. The AHB descriptor lives in the swapchain.
+
+## Vulkan trace and cache checks
+
+Set `WRAPPER_TRACE=rendering,pipelines`, `WRAPPER_TRACE_LINES=300` and
+`WRAPPER_LOG_FILE=stderr` to capture selected Vulkan calls. Trace works
+independently of `WRAPPER_LOG_LEVEL`. The process shares one line budget
+across devices and threads. Restart to reset the budget.
+
+The pipeline cache checks the payload hash even when its size stays constant.
+An invalid file is ignored. If the driver rejects saved data, the wrapper
+retries with an empty cache. Failed saves remain pending. A launcher request
+is acknowledged only after a successful save pass. Run
+`python3 src/vulkan/wrapper/tests/test_trace_cache.py` for the host checks.
+
 ## Environment variables
 
 | Variable | Meaning |
@@ -161,12 +177,14 @@ device with both manual modes and automatic fallback before release.
 | `WRAPPER_PIPELINE_CACHE_SAVE_FORCE` | save at least this often (seconds) while pipelines keep coming, default 600 |
 | `WRAPPER_PIPELINE_CACHE_SAVE` | `exit`: save only when the device is destroyed or the process exits through `exit()` (no stalls while playing, but nothing is kept if the process is killed); default: also while running |
 | `WRAPPER_PIPELINE_CACHE_REQUEST` | path of a file the launcher writes a token into to ask for a save right now (the game is about to be killed); the wrapper answers with the same token in `<path>.done` and keeps `<path>.alive.<pid>` while it listens |
-| `WRAPPER_PIPELINE_CACHE_MAX_SIZE` | size limit (MiB) of the cache file, default 512. A bigger cache isn't saved, and a file already over the limit isn't loaded: it's deleted and the cache starts empty. The cache can't be trimmed (the driver's data is one opaque blob), so this is a ceiling; lower it to see whether a huge cache is what makes a game hitch |
+| `WRAPPER_PIPELINE_CACHE_MAX_SIZE` | size limit (MiB) of the cache file, default 512. A bigger cache isn't saved, and a file already over the limit is ignored. The cache can't be trimmed (the driver's data is one opaque blob), so this is a ceiling; lower it to see whether a huge cache is what makes a game hitch |
 | `WRAPPER_PIPELINE_CACHE_IMPLICIT` | `0` turns the persistent cache off altogether. One cache of the wrapper's own is used for pipelines created without a `VkPipelineCache` and for ones created with an empty application cache (vkd3d-proton makes one per pipeline); application caches with real data are left alone. Default on |
 | `WRAPPER_NO_BCN_THREAD` | decompress on the calling thread only |
 | `WRAPPER_MARK_BCN` | fill emulated textures with a per format color (debug) |
 | `WRAPPER_NO_PATCH_OPCONSTCOMP` | Mali: skip the OpSpecConstantComposite patch |
 | `WRAPPER_NO_REMOVE_CLIP_DISTANCE` | Mali: keep ClipDistance / CullDistance |
 | `WRAPPER_LOG_LEVEL` | `info,error,shader,validation,bcn,apidump` |
+| `WRAPPER_TRACE` | off by default. Use `rendering` for command buffers, draws, dispatch, images, allocations and submits, `pipelines` for graphics and compute pipeline creation, or `1` / `all` for both |
+| `WRAPPER_TRACE_LINES` | maximum trace lines per process, default 300, capped at 100000. Zero disables tracing |
 | `WRAPPER_LOG_FILE` | log file path, or `stdout` / `stderr` |
 | `WRAPPER_LAYER_PATH` | where the validation / api_dump layers are |

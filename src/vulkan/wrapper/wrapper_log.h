@@ -21,6 +21,19 @@ extern "C" {
 void
 init_wrapper_logging(void);
 
+enum wrapper_trace_category {
+   WRAPPER_TRACE_RENDERING = 1,
+   WRAPPER_TRACE_PIPELINES = 2,
+};
+
+extern unsigned wrapper_trace_mask;
+int wrapper_trace_take(void);
+
+#define WRAPPER_TRACE(category, fmt, ...) do { \
+   if ((wrapper_trace_mask & WRAPPER_TRACE_##category) && wrapper_trace_take()) \
+      write_to_logfile(fmt, "trace", ##__VA_ARGS__); \
+} while (0)
+
 void
 dump_shader_code(const uint32_t *code, size_t size);
 

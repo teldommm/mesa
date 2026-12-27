@@ -64,6 +64,7 @@ TEMPLATE_C = Template(COPYRIGHT + """\
 /* This file generated from ${filename}, don't edit directly. */
 
 #include "wrapper_private.h"
+#include "wrapper_log.h"
 #include "wrapper_trampolines.h"
 
 % for e in entrypoints:
@@ -130,6 +131,9 @@ ${e.prefixed_name('wrapper_tramp')}(${e.decl_params()})
       % endif
     % endif
   % elif e.params[0].type == 'VkCommandBuffer':
+    % if e.name.startswith(('CmdDraw', 'CmdDispatch', 'CmdBeginRender', 'CmdEndRender', 'CmdPipelineBarrier', 'CmdBindPipeline', 'EndCommandBuffer')):
+    WRAPPER_TRACE(RENDERING, "vk${e.name} cb=%p", (void *)${e.params[0].name});
+    % endif
     VK_FROM_HANDLE(wrapper_command_buffer, wcb, ${e.params[0].name});
     % if e.return_type == 'void':
       % if len(e.params) > 1:

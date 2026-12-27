@@ -151,8 +151,7 @@ wsi_create_ahardware_buffer_image_mem(const struct wsi_swapchain *chain,
    if (result != VK_SUCCESS)
       return result;
 
-   /* Images with an external format can't be mutable, so recreate the image
-    * accordingly before binding the AHardwareBuffer memory.
+   /* Choose the flags before creating the only direct image.
     */
    VkImageCreateInfo image_create_info = info->create;
    if (format_props.externalFormat)
@@ -166,7 +165,6 @@ wsi_create_ahardware_buffer_image_mem(const struct wsi_swapchain *chain,
       return result;
    }
 
-   wsi->DestroyImage(chain->device, image->image, &chain->alloc);
    image->image = new_image;
 
    const VkMemoryDedicatedAllocateInfo memory_dedicated_info = {
@@ -412,15 +410,7 @@ wsi_configure_android_image(const struct wsi_swapchain *chain,
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
    }
 
-   info->ahardware_buffer_desc =
-      vk_zalloc(&chain->alloc, sizeof(AHardwareBuffer_Desc), 8,
-                VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
-   if (!info->ahardware_buffer_desc) {
-      wsi_destroy_image_info(chain, info);
-      return VK_ERROR_OUT_OF_HOST_MEMORY;
-   }
-
-   *info->ahardware_buffer_desc = (AHardwareBuffer_Desc) {
+   info->ahardware_buffer_desc = (AHardwareBuffer_Desc) {
       .width = pCreateInfo->imageExtent.width,
       .height = pCreateInfo->imageExtent.height,
       .layers = pCreateInfo->imageArrayLayers,
@@ -433,7 +423,7 @@ wsi_configure_android_image(const struct wsi_swapchain *chain,
                 pCreateInfo->imageExtent.width, pCreateInfo->imageExtent.height,
                 blit ? "blit" : android_params->ubwc ? "direct UBWC" : "direct",
                 info->create.format, info->create.usage, ahb_format,
-                (unsigned long long)info->ahardware_buffer_desc->usage);
+                (unsigned long long)info->ahardware_buffer_desc.usage);
 
    if (blit) {
       wsi_configure_image_blit_image(chain, info);
