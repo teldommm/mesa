@@ -643,7 +643,7 @@ wrapper_AllocateMemory(VkDevice _device,
    if (result == VK_SUCCESS && device->budget_table)
       wrapper_budget_track(device, pAllocateInfo, *pMemory);
 
-   return result;
+   return wrapper_trace_result(result, "vkAllocateMemory");
 }
 
 VKAPI_ATTR void VKAPI_CALL

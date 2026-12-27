@@ -124,14 +124,21 @@ ${e.prefixed_name('wrapper_tramp')}(${e.decl_params()})
     vk_device->dispatch_table.${e.name}(vk_device->dispatch_handle);
       % endif
     % else:
-      % if len(e.params) > 1:
-    return vk_device->dispatch_table.${e.name}(vk_device->dispatch_handle, ${e.call_params(1)});
+      <% args = e.call_params(1) if len(e.params) > 1 else '' %>
+      % if e.return_type == 'VkResult':
+    VkResult result = vk_device->dispatch_table.${e.name}(vk_device->dispatch_handle${', ' + args if args else ''});
+    return wrapper_trace_result(result, "vk${e.name}");
       % else:
-    return vk_device->dispatch_table.${e.name}(vk_device->dispatch_handle);
+    return vk_device->dispatch_table.${e.name}(vk_device->dispatch_handle${', ' + args if args else ''});
       % endif
     % endif
   % elif e.params[0].type == 'VkCommandBuffer':
-    % if e.name.startswith(('CmdDraw', 'CmdDispatch', 'CmdBeginRender', 'CmdEndRender', 'CmdPipelineBarrier', 'CmdBindPipeline', 'EndCommandBuffer')):
+    % if e.name == 'CmdBeginRendering':
+    WRAPPER_TRACE(RENDERING, "vkCmdBeginRendering cb=%p area=%ux%u colors=%u depth=%d stencil=%d",
+                  (void *)commandBuffer, pRenderingInfo->renderArea.extent.width,
+                  pRenderingInfo->renderArea.extent.height, pRenderingInfo->colorAttachmentCount,
+                  pRenderingInfo->pDepthAttachment != NULL, pRenderingInfo->pStencilAttachment != NULL);
+    % elif e.name.startswith(('CmdDraw', 'CmdDispatch', 'CmdBeginRender', 'CmdEndRender', 'CmdPipelineBarrier', 'CmdBindPipeline', 'EndCommandBuffer')):
     WRAPPER_TRACE(RENDERING, "vk${e.name} cb=%p", (void *)${e.params[0].name});
     % endif
     VK_FROM_HANDLE(wrapper_command_buffer, wcb, ${e.params[0].name});
@@ -142,10 +149,12 @@ ${e.prefixed_name('wrapper_tramp')}(${e.decl_params()})
     wcb->device->dispatch_table.${e.name}(wcb->dispatch_handle);
       % endif
     % else:
-      % if len(e.params) > 1:
-    return wcb->device->dispatch_table.${e.name}(wcb->dispatch_handle, ${e.call_params(1)});
+      <% args = e.call_params(1) if len(e.params) > 1 else '' %>
+      % if e.return_type == 'VkResult':
+    VkResult result = wcb->device->dispatch_table.${e.name}(wcb->dispatch_handle${', ' + args if args else ''});
+    return wrapper_trace_result(result, "vk${e.name}");
       % else:
-    return wcb->device->dispatch_table.${e.name}(wcb->dispatch_handle);
+    return wcb->device->dispatch_table.${e.name}(wcb->dispatch_handle${', ' + args if args else ''});
       % endif
     % endif
   % elif e.params[0].type == 'VkQueue':
@@ -157,10 +166,12 @@ ${e.prefixed_name('wrapper_tramp')}(${e.decl_params()})
     wqueue->device->dispatch_table.${e.name}(wqueue->dispatch_handle);
       % endif
     % else:
-      % if len(e.params) > 1:
-    return wqueue->device->dispatch_table.${e.name}(wqueue->dispatch_handle, ${e.call_params(1)});
+      <% args = e.call_params(1) if len(e.params) > 1 else '' %>
+      % if e.return_type == 'VkResult':
+    VkResult result = wqueue->device->dispatch_table.${e.name}(wqueue->dispatch_handle${', ' + args if args else ''});
+    return wrapper_trace_result(result, "vk${e.name}");
       % else:
-    return wqueue->device->dispatch_table.${e.name}(wqueue->dispatch_handle);
+    return wqueue->device->dispatch_table.${e.name}(wqueue->dispatch_handle${', ' + args if args else ''});
       % endif
     % endif
   % else:

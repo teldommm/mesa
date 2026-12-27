@@ -183,7 +183,7 @@ write_to_logfile(const char *fmt, const char *level, ...)
 unsigned wrapper_trace_mask;
 static atomic_uint trace_remaining;
 
-int
+static int
 wrapper_trace_take(void)
 {
    unsigned n = atomic_load_explicit(&trace_remaining, memory_order_relaxed);
@@ -194,6 +194,56 @@ wrapper_trace_take(void)
          return 1;
    }
    return 0;
+}
+
+/* Process-wide, independent of the live trace budget. No disk I/O until loss. */
+unsigned wrapper_history_size;
+typedef char history_line[384];
+static history_line *history;
+static unsigned history_head, history_count;
+static pthread_mutex_t history_lock = PTHREAD_MUTEX_INITIALIZER;
+
+void
+wrapper_trace_emit(unsigned category, const char *fmt, ...)
+{
+   const int live = (wrapper_trace_mask & category) && wrapper_trace_take();
+   if (!live && !wrapper_history_size)
+      return;
+   history_line line;
+   va_list args;
+   va_start(args, fmt);
+   vsnprintf(line, sizeof(line), fmt, args);
+   va_end(args);
+   if (wrapper_history_size) {
+      pthread_mutex_lock(&history_lock);
+      snprintf(history[history_head], sizeof(history_line), "%s", line);
+      history_head = (history_head + 1) % wrapper_history_size;
+      if (history_count < wrapper_history_size)
+         history_count++;
+      pthread_mutex_unlock(&history_lock);
+   }
+   if (live)
+      write_to_logfile("%s", "trace", line);
+}
+
+VkResult
+wrapper_trace_result(VkResult result, const char *operation)
+{
+   if (result != VK_ERROR_DEVICE_LOST || !wrapper_history_size)
+      return result;
+   pthread_mutex_lock(&history_lock);
+   if (history_count) {
+      write_to_logfile("VK_ERROR_DEVICE_LOST at %s, last %u events",
+                       "history", operation, history_count);
+      while (history_count) {
+         unsigned i = (history_head + wrapper_history_size - history_count)
+                      % wrapper_history_size;
+         write_to_logfile("%s", "history", history[i]);
+         history_count--;
+      }
+   }
+   pthread_mutex_unlock(&history_lock);
+   return result;
 }
 
 static void
@@ -222,7 +272,19 @@ init_logging_once(void)
       else
          atomic_store(&trace_remaining, n > 100000 ? 100000 : (unsigned)n);
    }
-   if (!wrapper_log_mask && !wrapper_trace_mask)
+   const char *enable = getenv("WRAPPER_TRACE_HISTORY");
+   if (enable && !strcmp(enable, "1")) {
+      const char *value = getenv("WRAPPER_TRACE_HISTORY_SIZE");
+      long n = value ? strtol(value, NULL, 10) : 128;
+      if (n > 0) {
+         unsigned count = n > 1024 ? 1024 : (unsigned)n;
+         history = calloc(count, sizeof(history_line));
+         if (history)
+            wrapper_history_size = count;
+      }
+   }
+   if (!wrapper_log_mask && !wrapper_trace_mask && !wrapper_history_size &&
+       !getenv("WRAPPER_LOG_EXTENSIONS"))
       return;
 
    create_folder(WRAPPER_DIR);

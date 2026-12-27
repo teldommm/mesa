@@ -297,6 +297,18 @@ wrapper_setup_device_extensions(struct wrapper_physical_device *pdevice)
       return result;
    }
 
+   if (debug_get_bool_option("WRAPPER_LOG_EXTENSIONS", false)) {
+      const VkPhysicalDeviceProperties *props = &pdevice->properties2.properties;
+      write_to_logfile("GPU=%s vendor=%#x device=%#x driver=%#x Vulkan=%u.%u.%u native=%u",
+                       "extensions", props->deviceName, props->vendorID, props->deviceID,
+                       props->driverVersion, VK_API_VERSION_MAJOR(props->apiVersion),
+                       VK_API_VERSION_MINOR(props->apiVersion),
+                       VK_API_VERSION_PATCH(props->apiVersion), pdevice_extension_count);
+      for (uint32_t i = 0; i < pdevice_extension_count; ++i)
+         write_to_logfile("%s revision=%u", "extensions",
+                          pdevice_extensions[i].extensionName, pdevice_extensions[i].specVersion);
+   }
+
    *exts = wrapper_device_extensions;
    for (int i = 0; i < VK_DEVICE_EXTENSION_COUNT; i++)
       pdevice->extension_versions[i] = vk_device_extensions[i].specVersion;
@@ -324,6 +336,13 @@ wrapper_setup_device_extensions(struct wrapper_physical_device *pdevice)
    }
 
    free(pdevice_extensions);
+
+   /* KHR promotes the identical EXT enum values. No fallback to LOAD/STORE. */
+   if (!exts->KHR_load_store_op_none && exts->EXT_load_store_op_none &&
+       debug_get_bool_option("WRAPPER_EMULATE_LOAD_STORE_OP_NONE", true)) {
+      exts->KHR_load_store_op_none = true;
+      WRAPPER_LOG(info, "Providing VK_KHR_load_store_op_none via EXT");
+   }
 
    /* EXT and KHR use the same feature/property structures and semantics. */
    if (exts->KHR_robustness2)
@@ -732,6 +751,9 @@ wrapper_physical_device_init(struct wrapper_instance *instance,
    struct vk_device_extension_table visible_extensions = *wsi_exts;
    struct vk_device_extension_table *exts = &visible_extensions;
    wrapper_apply_device_extension_blacklist(exts);
+   if (!pdevice->base_supported_extensions.KHR_load_store_op_none &&
+       !exts->EXT_load_store_op_none)
+      exts->KHR_load_store_op_none = false;
    if (!exts->EXT_memory_budget)
       pdevice->emulate_memory_budget = false;
 

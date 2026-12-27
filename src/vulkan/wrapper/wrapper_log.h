@@ -27,11 +27,16 @@ enum wrapper_trace_category {
 };
 
 extern unsigned wrapper_trace_mask;
-int wrapper_trace_take(void);
+extern unsigned wrapper_history_size;
+void wrapper_trace_emit(unsigned category, const char *fmt, ...)
+   __attribute__((format(printf, 2, 3)));
+VkResult wrapper_trace_result(VkResult result, const char *operation);
 
-#define WRAPPER_TRACE(category, fmt, ...) do { \
-   if ((wrapper_trace_mask & WRAPPER_TRACE_##category) && wrapper_trace_take()) \
-      write_to_logfile(fmt, "trace", ##__VA_ARGS__); \
+#define WRAPPER_TRACE_ACTIVE(category) \
+   ((wrapper_trace_mask & WRAPPER_TRACE_##category) || wrapper_history_size)
+#define WRAPPER_TRACE(category, ...) do { \
+   if (WRAPPER_TRACE_ACTIVE(category)) \
+      wrapper_trace_emit(WRAPPER_TRACE_##category, __VA_ARGS__); \
 } while (0)
 
 void

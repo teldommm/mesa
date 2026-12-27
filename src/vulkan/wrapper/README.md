@@ -138,6 +138,37 @@ retries with an empty cache. Failed saves remain pending. A launcher request
 is acknowledged only after a successful save pass. Run
 `python3 src/vulkan/wrapper/tests/test_trace_cache.py` for the host checks.
 
+### Diagnostics and cache limits
+
+`WRAPPER_LOG_EXTENSIONS=1` writes the underlying device name, raw driver
+version, Vulkan API version and each device extension with its revision before
+the wrapper adds aliases, filters names or applies identity overrides.
+These entries and the history dump use `WRAPPER_LOG_FILE` independently
+of the live trace limit. Use a writable path or `stderr`.
+
+`WRAPPER_TRACE=pipelines` records graphics stage masks, render pass,
+subpass, topology, MSAA, up to eight dynamic color formats, depth and stencil
+formats, compute handles, batch sizes, result codes and elapsed microseconds.
+Unavailable formats use zero. A traditional render pass is identified by its
+handle. `WRAPPER_TRACE=rendering` includes the dynamic rendering area.
+
+`WRAPPER_TRACE_HISTORY=1` retains both categories even with live trace off.
+On VK_ERROR_DEVICE_LOST the wrapper dumps the most recent events in order
+and clears the ring. It observes queue submits, generated driver calls
+(including waits), pipeline creation, image creation and memory allocation.
+History is shared by devices in a process. It cannot catch a process kill,
+a hard hang or a driver crash that never returns a result.
+
+Decoded BCn textures use a separate `wrapper-bcn-v1` directory under
+`WRAPPER_CACHE_PATH`. The cache key includes the source blocks, format and
+dimensions. Reads validate the length and checksum. Writers skip on contention
+or insufficient free space and replace files by rename. The size limit covers
+committed file lengths. Oldest files are evicted in batches on writes.
+Old flat cache files are left untouched and do not count toward the limit.
+
+Run `python3 src/vulkan/wrapper/tests/test_stage1.py` from the source root
+for host checks of extension selection, history, pipeline trace and BCn storage.
+
 ## Environment variables
 
 | Variable | Meaning |
@@ -167,6 +198,12 @@ is acknowledged only after a successful save pass. Run
 | `WRAPPER_SAFE_CREATE_DEVICE` | retry vkCreateDevice with a minimal pNext, retaining WSI timeline and aliased robustness2 features when needed (default on) |
 | `WRAPPER_DEVICE_FAULT` | enable VK_EXT_device_fault reports on device loss |
 | `WRAPPER_EMULATE_BCN` | BCn mode, see above (default 3) |
+| `WRAPPER_EMULATE_LOAD_STORE_OP_NONE` | default on. Offer KHR through native EXT when KHR is missing. Set to 0 to disable the alias. Native KHR always takes precedence |
+| `WRAPPER_LOG_EXTENSIONS` | 1 logs real device extensions at initialization, default off |
+| `WRAPPER_TRACE_HISTORY` | 1 enables an in-memory Device Lost history, default off |
+| `WRAPPER_TRACE_HISTORY_SIZE` | events retained per process, default 128, maximum 1024, zero disables |
+| `WRAPPER_BCN_CACHE_MB` | decoded texture cache limit in MiB, default 1024, zero disables |
+| `WRAPPER_BCN_CACHE_MIN_FREE_MB` | free space reserved on writes in MiB, default 2048 |
 | `WRAPPER_USE_BCN_CACHE` | keep decompressed textures in `WRAPPER_CACHE_PATH` |
 | `WRAPPER_CACHE_PATH` | directory of the BCn cache |
 | `WRAPPER_PIPELINE_CACHE` | persistent `VkPipelineCache` (the proprietary Qualcomm driver keeps no shader cache of its own, so games recompile shaders at every start). `0` off (default), `1` on. Only the proprietary Qualcomm driver gets the cache; on any other driver (Turnip has the Mesa shader cache) it stays off. Needs `WRAPPER_PIPELINE_CACHE_PATH` or `WRAPPER_CACHE_PATH` |

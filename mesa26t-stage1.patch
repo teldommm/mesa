@@ -1,0 +1,976 @@
+diff --git a/src/vulkan/wrapper/README.md b/src/vulkan/wrapper/README.md
+index 19e0332..907165d 100644
+--- a/src/vulkan/wrapper/README.md
++++ b/src/vulkan/wrapper/README.md
+@@ -138,6 +138,37 @@ retries with an empty cache. Failed saves remain pending. A launcher request
+ is acknowledged only after a successful save pass. Run
+ `python3 src/vulkan/wrapper/tests/test_trace_cache.py` for the host checks.
+ 
++### Diagnostics and cache limits
++
++`WRAPPER_LOG_EXTENSIONS=1` writes the underlying device name, raw driver
++version, Vulkan API version and each device extension with its revision before
++the wrapper adds aliases, filters names or applies identity overrides.
++These entries and the history dump use `WRAPPER_LOG_FILE` independently
++of the live trace limit. Use a writable path or `stderr`.
++
++`WRAPPER_TRACE=pipelines` records graphics stage masks, render pass,
++subpass, topology, MSAA, up to eight dynamic color formats, depth and stencil
++formats, compute handles, batch sizes, result codes and elapsed microseconds.
++Unavailable formats use zero. A traditional render pass is identified by its
++handle. `WRAPPER_TRACE=rendering` includes the dynamic rendering area.
++
++`WRAPPER_TRACE_HISTORY=1` retains both categories even with live trace off.
++On VK_ERROR_DEVICE_LOST the wrapper dumps the most recent events in order
++and clears the ring. It observes queue submits, generated driver calls
++(including waits), pipeline creation, image creation and memory allocation.
++History is shared by devices in a process. It cannot catch a process kill,
++a hard hang or a driver crash that never returns a result.
++
++Decoded BCn textures use a separate `wrapper-bcn-v1` directory under
++`WRAPPER_CACHE_PATH`. The cache key includes the source blocks, format and
++dimensions. Reads validate the length and checksum. Writers skip on contention
++or insufficient free space and replace files by rename. The size limit covers
++committed file lengths. Oldest files are evicted in batches on writes.
++Old flat cache files are left untouched and do not count toward the limit.
++
++Run `python3 src/vulkan/wrapper/tests/test_stage1.py` from the source root
++for host checks of extension selection, history, pipeline trace and BCn storage.
++
+ ## Environment variables
+ 
+ | Variable | Meaning |
+@@ -167,6 +198,12 @@ is acknowledged only after a successful save pass. Run
+ | `WRAPPER_SAFE_CREATE_DEVICE` | retry vkCreateDevice with a minimal pNext, retaining WSI timeline and aliased robustness2 features when needed (default on) |
+ | `WRAPPER_DEVICE_FAULT` | enable VK_EXT_device_fault reports on device loss |
+ | `WRAPPER_EMULATE_BCN` | BCn mode, see above (default 3) |
++| `WRAPPER_EMULATE_LOAD_STORE_OP_NONE` | default on. Offer KHR through native EXT when KHR is missing. Set to 0 to disable the alias. Native KHR always takes precedence |
++| `WRAPPER_LOG_EXTENSIONS` | 1 logs real device extensions at initialization, default off |
++| `WRAPPER_TRACE_HISTORY` | 1 enables an in-memory Device Lost history, default off |
++| `WRAPPER_TRACE_HISTORY_SIZE` | events retained per process, default 128, maximum 1024, zero disables |
++| `WRAPPER_BCN_CACHE_MB` | decoded texture cache limit in MiB, default 1024, zero disables |
++| `WRAPPER_BCN_CACHE_MIN_FREE_MB` | free space reserved on writes in MiB, default 2048 |
+ | `WRAPPER_USE_BCN_CACHE` | keep decompressed textures in `WRAPPER_CACHE_PATH` |
+ | `WRAPPER_CACHE_PATH` | directory of the BCn cache |
+ | `WRAPPER_PIPELINE_CACHE` | persistent `VkPipelineCache` (the proprietary Qualcomm driver keeps no shader cache of its own, so games recompile shaders at every start). `0` off (default), `1` on. Only the proprietary Qualcomm driver gets the cache; on any other driver (Turnip has the Mesa shader cache) it stays off. Needs `WRAPPER_PIPELINE_CACHE_PATH` or `WRAPPER_CACHE_PATH` |
+diff --git a/src/vulkan/wrapper/tests/test_stage1.py b/src/vulkan/wrapper/tests/test_stage1.py
+new file mode 100644
+index 0000000..cbd7418
+--- /dev/null
++++ b/src/vulkan/wrapper/tests/test_stage1.py
+@@ -0,0 +1,153 @@
++#!/usr/bin/env python3
++"""Host regressions for the Vulkan wrapper. No Android driver required."""
++import subprocess
++import tempfile
++from test_trace_cache import compile_test, wrapper
++
++
++def section(name, start, end):
++    text = (wrapper / name).read_text()
++    i = text.index(start)
++    return text[i:text.index(end, i)]
++
++
++def test_bcn():
++    code = r"""
++#include <assert.h>
++#define XXH_INLINE_ALL
++#include "util/xxhash.h"
++#include "wrapper_bcn_cache.h"
++int main(void) {
++   struct bcn_disk_cache c = {.dir=open(".", O_DIRECTORY|O_RDONLY), .limit=48};
++   const char *names[] = {"0000000000000001.bcn", "0000000000000002.bcn",
++                          "0000000000000003.bcn", "0000000000000004.bcn"};
++   char src[8]="abcdefg", dst[8];
++   fclose(fopen("unrelated.bcn","w"));
++   for (int i=0; i<3; i++)
++      assert(bcn_cache_store(&c,names[i],src,8));
++   struct timespec times[2] = {{1,0},{1,0}};
++   assert(!utimensat(c.dir,names[0],times,0));
++   assert(bcn_cache_store(&c,names[3],src,8));
++   assert(access(names[0],F_OK) && !access("unrelated.bcn",F_OK));
++   assert(bcn_cache_load(c.dir,names[3],dst,8) && !memcmp(src,dst,8));
++   assert(!bcn_cache_load(c.dir,names[3],dst,7));
++   int fd = open(names[3],O_WRONLY);
++   assert(pwrite(fd,"x",1,9)==1);
++   close(fd);
++   assert(!bcn_cache_load(c.dir,names[3],dst,8));
++   assert(bcn_cache_store(&c,names[3],src,8));
++   assert(bcn_cache_load(c.dir,names[3],dst,8));
++   c.reserve = 1ULL<<60;
++   assert(!bcn_cache_store(&c,names[0],src,8));
++   c.reserve=0; c.limit=15;
++   assert(!bcn_cache_store(&c,names[0],src,8));
++   assert(access(".pending",F_OK));
++   close(c.dir);
++}
++"""
++    with tempfile.TemporaryDirectory() as tmp:
++        subprocess.run([compile_test(tmp, code, 'bcn')], cwd=tmp, check=True)
++    print('PASS: BCn checksum, eviction, reserve, oversize, isolation and repair')
++
++
++def test_trace_history():
++    code = r"""
++#include <assert.h>
++#include <stdbool.h>
++#include "wrapper_log.h"
++#define vk_find_struct_const(chain, name) find(chain, VK_STRUCTURE_TYPE_##name)
++static const void *find(const void *p, VkStructureType t) {
++   for (const VkBaseInStructure *s=p; s; s=s->pNext)
++      if (s->sType==t) return s;
++   return NULL;
++}
++""" + section('wrapper_pipeline_cache.c', 'static void\ntrace_graphics_info',
++              'VKAPI_ATTR VkResult VKAPI_CALL') + r"""
++int main(void) {
++   init_wrapper_logging();
++   VkFormat colors[2]={VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_B8G8R8A8_UNORM};
++   VkPipelineRenderingCreateInfo r={.sType=VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
++      .colorAttachmentCount=2, .pColorAttachmentFormats=colors};
++   VkPipelineRasterizationStateCreateInfo rs={0};
++   VkPipelineShaderStageCreateInfo stage={.stage=VK_SHADER_STAGE_VERTEX_BIT};
++   VkGraphicsPipelineCreateInfo ci={.pNext=&r,.pRasterizationState=&rs,
++      .stageCount=1,.pStages=&stage};
++   trace_graphics_info(&ci,0);
++   for (int i=0;i<6;i++) WRAPPER_TRACE(RENDERING,"event %d",i);
++   assert(wrapper_trace_result(VK_TIMEOUT,"timeout")==VK_TIMEOUT);
++   assert(wrapper_trace_result(VK_ERROR_DEVICE_LOST,"wait")==VK_ERROR_DEVICE_LOST);
++   wrapper_trace_result(VK_ERROR_DEVICE_LOST,"duplicate");
++}
++"""
++    with tempfile.TemporaryDirectory() as tmp:
++        exe = compile_test(tmp, code, 'history', wrapper / 'wrapper_log.c')
++        env = dict(WRAPPER_LOG_FILE='stdout')
++        assert not subprocess.check_output([exe], env=env)
++        env.update(WRAPPER_TRACE_HISTORY='1', WRAPPER_TRACE_HISTORY_SIZE='3')
++        lines = subprocess.check_output([exe], env=env, text=True).splitlines()
++        assert len(lines) == 4 and 'at wait' in lines[0]
++        assert [x.split()[-1] for x in lines[1:]] == ['3','4','5']
++        env.update(WRAPPER_TRACE='pipelines', WRAPPER_TRACE_LINES='2')
++        out = subprocess.check_output([exe], env=env, text=True)
++        assert 'color[1]=44' in out and 'dynamic=1 colors=2 first=37' in out
++        assert out.count('[history]') == 4 and out.count('[trace]') == 2
++    print('PASS: dynamic rendering, history wrap, loss-only flush and trace budget')
++
++
++def test_extensions():
++    code = r"""
++#include <assert.h>
++#include <stdbool.h>
++#include <string.h>
++#include <vulkan/vulkan.h>
++#define VK_DEVICE_EXTENSION_COUNT 4
++struct vk_device_extension_table {
++   union {
++      struct { bool EXT_load_store_op_none, KHR_load_store_op_none,
++                    EXT_robustness2, KHR_robustness2; };
++      bool extensions[4];
++   };
++};
++static const struct vk_device_extension_table wrapper_device_extensions, wrapper_filter_extensions;
++static const VkExtensionProperties vk_device_extensions[]={
++   {VK_EXT_LOAD_STORE_OP_NONE_EXTENSION_NAME}, {VK_KHR_LOAD_STORE_OP_NONE_EXTENSION_NAME}};
++struct physical {struct vk_device_extension_table base_supported_extensions;};
++struct wrapper_device {
++   struct physical *physical;
++   struct {struct vk_device_extension_table enabled_extensions;} vk;
++};
++#define WRAPPER_LOG(...) ((void)0)
++#define debug_get_bool_option(name, def) allow
++""" + section('wrapper_device.c','static void\nadd_extension(', '/* Extensions the wrapper') + r"""
++int main(void) {
++   for (int mask=0; mask<8; ++mask) {
++      bool ext=mask&1, khr=mask&2, allow=mask&4;
++      struct physical p={.base_supported_extensions={
++         .EXT_load_store_op_none=ext,.KHR_load_store_op_none=khr}};
++      struct vk_device_extension_table visible=p.base_supported_extensions, *exts=&visible;
++""" + section('wrapper_physical_device.c','   if (!exts->KHR_load_store_op_none',
++              '   /* EXT and KHR use') + r"""
++      assert(visible.KHR_load_store_op_none==(khr || (ext && allow)));
++      if (!visible.KHR_load_store_op_none) continue;
++      struct wrapper_device d={.physical=&p};
++      d.vk.enabled_extensions.KHR_load_store_op_none=true;
++      const char *names[4]; uint32_t count=0;
++      wrapper_filter_enabled_extensions(&d,&count,names);
++      assert(count==1 && !strcmp(names[0],vk_device_extensions[khr].extensionName));
++      if (ext && !khr) {
++         d.vk.enabled_extensions.EXT_load_store_op_none=true; count=0;
++         wrapper_filter_enabled_extensions(&d,&count,names);
++         assert(count==1);
++      }
++   }
++}
++"""
++    with tempfile.TemporaryDirectory() as tmp:
++        subprocess.run([compile_test(tmp, code, 'ext')], check=True)
++    print('PASS: native, EXT alias, opt-out, unsupported and deduplication')
++
++
++if __name__ == '__main__':
++    test_bcn()
++    test_trace_history()
++    test_extensions()
+diff --git a/src/vulkan/wrapper/vk_wrapper_trampolines_gen.py b/src/vulkan/wrapper/vk_wrapper_trampolines_gen.py
+index 718dc78..63ad7fb 100644
+--- a/src/vulkan/wrapper/vk_wrapper_trampolines_gen.py
++++ b/src/vulkan/wrapper/vk_wrapper_trampolines_gen.py
+@@ -124,14 +124,21 @@ ${e.prefixed_name('wrapper_tramp')}(${e.decl_params()})
+     vk_device->dispatch_table.${e.name}(vk_device->dispatch_handle);
+       % endif
+     % else:
+-      % if len(e.params) > 1:
+-    return vk_device->dispatch_table.${e.name}(vk_device->dispatch_handle, ${e.call_params(1)});
++      <% args = e.call_params(1) if len(e.params) > 1 else '' %>
++      % if e.return_type == 'VkResult':
++    VkResult result = vk_device->dispatch_table.${e.name}(vk_device->dispatch_handle${', ' + args if args else ''});
++    return wrapper_trace_result(result, "vk${e.name}");
+       % else:
+-    return vk_device->dispatch_table.${e.name}(vk_device->dispatch_handle);
++    return vk_device->dispatch_table.${e.name}(vk_device->dispatch_handle${', ' + args if args else ''});
+       % endif
+     % endif
+   % elif e.params[0].type == 'VkCommandBuffer':
+-    % if e.name.startswith(('CmdDraw', 'CmdDispatch', 'CmdBeginRender', 'CmdEndRender', 'CmdPipelineBarrier', 'CmdBindPipeline', 'EndCommandBuffer')):
++    % if e.name == 'CmdBeginRendering':
++    WRAPPER_TRACE(RENDERING, "vkCmdBeginRendering cb=%p area=%ux%u colors=%u depth=%d stencil=%d",
++                  (void *)commandBuffer, pRenderingInfo->renderArea.extent.width,
++                  pRenderingInfo->renderArea.extent.height, pRenderingInfo->colorAttachmentCount,
++                  pRenderingInfo->pDepthAttachment != NULL, pRenderingInfo->pStencilAttachment != NULL);
++    % elif e.name.startswith(('CmdDraw', 'CmdDispatch', 'CmdBeginRender', 'CmdEndRender', 'CmdPipelineBarrier', 'CmdBindPipeline', 'EndCommandBuffer')):
+     WRAPPER_TRACE(RENDERING, "vk${e.name} cb=%p", (void *)${e.params[0].name});
+     % endif
+     VK_FROM_HANDLE(wrapper_command_buffer, wcb, ${e.params[0].name});
+@@ -142,10 +149,12 @@ ${e.prefixed_name('wrapper_tramp')}(${e.decl_params()})
+     wcb->device->dispatch_table.${e.name}(wcb->dispatch_handle);
+       % endif
+     % else:
+-      % if len(e.params) > 1:
+-    return wcb->device->dispatch_table.${e.name}(wcb->dispatch_handle, ${e.call_params(1)});
++      <% args = e.call_params(1) if len(e.params) > 1 else '' %>
++      % if e.return_type == 'VkResult':
++    VkResult result = wcb->device->dispatch_table.${e.name}(wcb->dispatch_handle${', ' + args if args else ''});
++    return wrapper_trace_result(result, "vk${e.name}");
+       % else:
+-    return wcb->device->dispatch_table.${e.name}(wcb->dispatch_handle);
++    return wcb->device->dispatch_table.${e.name}(wcb->dispatch_handle${', ' + args if args else ''});
+       % endif
+     % endif
+   % elif e.params[0].type == 'VkQueue':
+@@ -157,10 +166,12 @@ ${e.prefixed_name('wrapper_tramp')}(${e.decl_params()})
+     wqueue->device->dispatch_table.${e.name}(wqueue->dispatch_handle);
+       % endif
+     % else:
+-      % if len(e.params) > 1:
+-    return wqueue->device->dispatch_table.${e.name}(wqueue->dispatch_handle, ${e.call_params(1)});
++      <% args = e.call_params(1) if len(e.params) > 1 else '' %>
++      % if e.return_type == 'VkResult':
++    VkResult result = wqueue->device->dispatch_table.${e.name}(wqueue->dispatch_handle${', ' + args if args else ''});
++    return wrapper_trace_result(result, "vk${e.name}");
+       % else:
+-    return wqueue->device->dispatch_table.${e.name}(wqueue->dispatch_handle);
++    return wqueue->device->dispatch_table.${e.name}(wqueue->dispatch_handle${', ' + args if args else ''});
+       % endif
+     % endif
+   % else:
+diff --git a/src/vulkan/wrapper/wrapper_bcn.c b/src/vulkan/wrapper/wrapper_bcn.c
+index 0dfe93e..f5551db 100755
+--- a/src/vulkan/wrapper/wrapper_bcn.c
++++ b/src/vulkan/wrapper/wrapper_bcn.c
+@@ -53,6 +53,7 @@
+ #define XXH_STATIC_LINKING_ONLY
+ #define XXH_IMPLEMENTATION
+ #include "util/xxhash.h"
++#include "wrapper_bcn_cache.h"
+ 
+ #define BCDEC_BC4BC5_PRECISE
+ #define BCDEC_IMPLEMENTATION
+@@ -807,7 +808,7 @@ wrapper_CreateImage(VkDevice _device,
+          track_external_resource(device, &device->external_images,
+                                  (uint64_t)(uintptr_t)*pImage, ext->handleTypes);
+    }
+-   return result;
++   return wrapper_trace_result(result, "vkCreateImage");
+ }
+ 
+ VKAPI_ATTR VkResult VKAPI_CALL
+@@ -1161,7 +1162,7 @@ struct bcn_options {
+    bool mark;
+    bool no_threads;
+    bool use_cache;
+-   const char *cache_path;
++   struct bcn_disk_cache cache;
+ };
+ 
+ static struct bcn_options bcn_options;
+@@ -1173,18 +1174,26 @@ bcn_init_options(void)
+    bcn_options.mark = debug_get_bool_option("WRAPPER_MARK_BCN", false);
+    bcn_options.no_threads = debug_get_bool_option("WRAPPER_NO_BCN_THREAD", false);
+    bcn_options.use_cache = debug_get_bool_option("WRAPPER_USE_BCN_CACHE", false);
+-   bcn_options.cache_path = getenv("WRAPPER_CACHE_PATH");
+-   if (bcn_options.use_cache &&
+-       (!bcn_options.cache_path || !*bcn_options.cache_path)) {
+-      WRAPPER_LOG(info, "BCn: WRAPPER_CACHE_PATH not set, cache disabled");
+-      bcn_options.use_cache = false;
+-   }
+-   if (bcn_options.use_cache) {
+-      /* The old code created a hardcoded com.winlator.cmod path instead */
+-      mode_t old_mask = umask(0);
+-      mkdir(bcn_options.cache_path, 0770);
+-      umask(old_mask);
+-   }
++   if (!bcn_options.use_cache)
++      return;
++   bcn_options.use_cache = false;
++   const char *path = getenv("WRAPPER_CACHE_PATH");
++   int64_t limit = debug_get_num_option("WRAPPER_BCN_CACHE_MB", 1024);
++   int64_t reserve = debug_get_num_option("WRAPPER_BCN_CACHE_MIN_FREE_MB", 2048);
++   if (!path || !*path || limit <= 0)
++      return;
++   mkdir(path, 0770);
++   int parent = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
++   if (parent < 0)
++      return;
++   mkdirat(parent, "wrapper-bcn-v1", 0700);
++   struct bcn_disk_cache *c = &bcn_options.cache;
++   c->dir = openat(parent, "wrapper-bcn-v1",
++                   O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
++   close(parent);
++   c->limit = (uint64_t)MIN2(limit, 1048576) << 20;
++   c->reserve = (uint64_t)CLAMP(reserve, 0, 1048576) << 20;
++   bcn_options.use_cache = c->dir >= 0;
+ }
+ 
+ static const struct bcn_options *
+@@ -1194,50 +1203,6 @@ bcn_get_options(void)
+    return &bcn_options;
+ }
+ 
+-static void
+-bcn_cache_name(char *buf, size_t size, const struct bcn_options *options,
+-               uint64_t hash, VkFormat format, uint32_t w, uint32_t h,
+-               uint32_t slices)
+-{
+-   snprintf(buf, size, "%s/%s_%016llx_%d_%ux%ux%u.bcn", options->cache_path,
+-            get_executable_name(), (unsigned long long)hash, format, w, h,
+-            slices);
+-}
+-
+-static bool
+-bcn_cache_load(const char *name, uint8_t *dst, size_t size)
+-{
+-   FILE *fp = fopen(name, "rb");
+-   if (!fp)
+-      return false;
+-   size_t read = fread(dst, 1, size, fp);
+-   fclose(fp);
+-   if (read == size)
+-      return true;
+-   unlink(name);
+-   return false;
+-}
+-
+-static void
+-bcn_cache_store(const char *name, const uint8_t *src, size_t size)
+-{
+-   char tmp[PATH_MAX];
+-   snprintf(tmp, sizeof(tmp), "%s.XXXXXX", name);
+-   int fd = mkstemp(tmp);
+-   if (fd < 0)
+-      return;
+-   FILE *fp = fdopen(fd, "wb");
+-   if (!fp) {
+-      close(fd);
+-      unlink(tmp);
+-      return;
+-   }
+-   size_t written = fwrite(src, 1, size, fp);
+-   fclose(fp);
+-   if (written != size || rename(tmp, name) != 0)
+-      unlink(tmp);
+-}
+-
+ static void
+ bcn_decode_slice(const struct bcn_options *options, VkFormat format,
+                  const uint8_t *src, uint32_t src_row_pitch,
+@@ -1354,15 +1319,15 @@ bcn_decode_region(const struct bcn_options *options,
+    const bool contiguous =
+       region->src_row_pitch == DIV_ROUND_UP(region->width, 4) * bcn_block_size(format) &&
+       (region->slices == 1 || region->src_slice_pitch == packed_slice);
+-   char cache_name[PATH_MAX];
++   char cache_name[21];
+    bool use_cache = options->use_cache && contiguous;
+ 
+    if (use_cache) {
+       const size_t src_size = packed_slice * region->slices;
+-      bcn_cache_name(cache_name, sizeof(cache_name), options,
+-                     XXH64(src, src_size, 0), format, region->width,
+-                     region->height, region->slices);
+-      if (bcn_cache_load(cache_name, dst, region->dst_size)) {
++      const uint32_t key[] = {format, region->width, region->height, region->slices};
++      uint64_t hash = XXH64(src, src_size, XXH64(key, sizeof(key), 0));
++      snprintf(cache_name, sizeof(cache_name), "%016llx.bcn", (unsigned long long)hash);
++      if (bcn_cache_load(options->cache.dir, cache_name, dst, region->dst_size)) {
+          WRAPPER_LOG(bcn, "Restored %ux%u BCn %d texture from %s",
+                      region->width, region->height, format, cache_name);
+          return;
+@@ -1379,7 +1344,7 @@ bcn_decode_region(const struct bcn_options *options,
+    }
+ 
+    if (use_cache)
+-      bcn_cache_store(cache_name, dst, region->dst_size);
++      bcn_cache_store(&bcn_options.cache, cache_name, dst, region->dst_size);
+ }
+ 
+ /* ------------------------------------------------------------------------ */
+diff --git a/src/vulkan/wrapper/wrapper_bcn_cache.h b/src/vulkan/wrapper/wrapper_bcn_cache.h
+new file mode 100644
+index 0000000..d9ede67
+--- /dev/null
++++ b/src/vulkan/wrapper/wrapper_bcn_cache.h
+@@ -0,0 +1,188 @@
++/* SPDX-License-Identifier: MIT
++ * Private disk cache for decoded, tightly packed BC textures. */
++#pragma once
++
++#include <dirent.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <pthread.h>
++#include <stdbool.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/file.h>
++#include <sys/stat.h>
++#include <sys/statvfs.h>
++#include <unistd.h>
++
++struct bcn_disk_cache {
++   int dir;
++   uint64_t limit, reserve, used;
++   struct timespec modified;
++   bool counted;
++};
++
++struct bcn_disk_entry {
++   char name[21];
++   time_t time;
++   uint64_t size;
++};
++
++static int
++bcn_oldest_first(const void *a, const void *b)
++{
++   const struct bcn_disk_entry *x = a, *y = b;
++   if (x->time == y->time)
++      return strcmp(x->name, y->name);
++   return x->time < y->time ? -1 : 1;
++}
++
++/* Called under an exclusive directory lock. Recount after other writers
++ * change the directory. Evict in batches to amortize directory scans. */
++static bool
++bcn_make_room(struct bcn_disk_cache *c, uint64_t bytes)
++{
++   struct stat st;
++   if (fstat(c->dir, &st))
++      return false;
++   if (c->counted && c->modified.tv_sec == st.st_mtim.tv_sec &&
++       c->modified.tv_nsec == st.st_mtim.tv_nsec && c->used <= c->limit - bytes)
++      return true;
++
++   c->counted = false;
++   int fd = openat(c->dir, ".", O_DIRECTORY | O_RDONLY | O_CLOEXEC);
++   if (fd < 0)
++      return false;
++   DIR *dir = fdopendir(fd);
++   if (!dir) {
++      close(fd);
++      return false;
++   }
++
++   bool ok = false;
++   struct bcn_disk_entry *entries = NULL;
++   size_t n = 0, cap = 0;
++   c->used = 0;
++   for (;;) {
++      errno = 0;
++      struct dirent *entry = readdir(dir);
++      if (!entry) {
++         if (errno)
++            goto done;
++         break;
++      }
++      const char *name = entry->d_name;
++      if (strspn(name, "0123456789abcdef") != 16 || strcmp(name + 16, ".bcn"))
++         continue;
++      if (fstatat(c->dir, name, &st, AT_SYMLINK_NOFOLLOW))
++         goto done;
++      if (!S_ISREG(st.st_mode))
++         continue;
++      if (n == cap) {
++         cap = cap ? cap * 2 : 128;
++         void *tmp = realloc(entries, cap * sizeof(*entries));
++         if (!tmp)
++            goto done;
++         entries = tmp;
++      }
++      memcpy(entries[n].name, name, sizeof(entries[n].name));
++      entries[n].time = st.st_mtime;
++      entries[n].size = st.st_size;
++      c->used += entries[n++].size;
++   }
++   if (c->used > c->limit - bytes) {
++      uint64_t target = (c->limit - bytes) * 7 / 8;
++      qsort(entries, n, sizeof(*entries), bcn_oldest_first);
++      for (size_t i = 0; i < n && c->used > target; ++i) {
++         if (!unlinkat(c->dir, entries[i].name, 0))
++            c->used -= entries[i].size;
++      }
++   }
++   ok = c->used <= c->limit - bytes;
++done:
++   free(entries);
++   closedir(dir);
++   return ok;
++}
++
++static bool
++bcn_cache_load(int dir, const char *name, void *dst, size_t size)
++{
++   int fd = openat(dir, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
++   if (fd < 0)
++      return false;
++   struct stat st;
++   uint64_t hash;
++   if (fstat(fd, &st) || !S_ISREG(st.st_mode) ||
++       (uint64_t)st.st_size != sizeof(hash) + size) {
++      close(fd);
++      return false;
++   }
++   FILE *fp = fdopen(fd, "rb");
++   if (!fp) {
++      close(fd);
++      return false;
++   }
++   bool ok = fread(&hash, sizeof(hash), 1, fp) == 1 &&
++             fread(dst, 1, size, fp) == size &&
++             hash == XXH64(dst, size, XXH64(name, 16, 0));
++   fclose(fp);
++   return ok;
++}
++
++static bool
++bcn_cache_store(struct bcn_disk_cache *c, const char *name,
++                const void *src, size_t size)
++{
++   static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
++   const uint64_t bytes = sizeof(uint64_t) + (uint64_t)size;
++   if (bytes > c->limit || bytes < size || pthread_mutex_trylock(&lock))
++      return false;
++
++   /* Avoid blocking render threads on concurrent writers. flock is per
++    * open file description, hence the separate in-process mutex above. */
++   bool ok = false;
++   if (flock(c->dir, LOCK_EX | LOCK_NB))
++      goto unlock;
++   const char *tmp = ".pending";
++   unlinkat(c->dir, tmp, 0);
++   struct statvfs fs;
++   if (fstatvfs(c->dir, &fs) || !fs.f_frsize ||
++       (uint64_t)fs.f_bavail * fs.f_frsize < c->reserve + bytes)
++      goto out;
++   struct stat old;
++   bool replacing = !fstatat(c->dir, name, &old, AT_SYMLINK_NOFOLLOW);
++   if (replacing)
++      c->counted = false;
++   if (!bcn_make_room(c, bytes))
++      goto out;
++   c->counted = false;
++
++   int fd = openat(c->dir, tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
++   if (fd < 0)
++      goto out;
++   FILE *fp = fdopen(fd, "wb");
++   if (fp) {
++      uint64_t hash = XXH64(src, size, XXH64(name, 16, 0));
++      ok = fwrite(&hash, sizeof(hash), 1, fp) == 1 &&
++           fwrite(src, 1, size, fp) == size;
++      if (fclose(fp))
++         ok = false;
++   } else {
++      close(fd);
++   }
++   if (!ok || renameat(c->dir, tmp, c->dir, name)) {
++      ok = false;
++      unlinkat(c->dir, tmp, 0);
++   } else if (!replacing && !fstat(c->dir, &old)) {
++      c->used += bytes;
++      c->modified = old.st_mtim;
++      c->counted = true;
++   }
++out:
++   flock(c->dir, LOCK_UN);
++unlock:
++   pthread_mutex_unlock(&lock);
++   return ok;
++}
+diff --git a/src/vulkan/wrapper/wrapper_device.c b/src/vulkan/wrapper/wrapper_device.c
+index e028c9b..fd0aa81 100644
+--- a/src/vulkan/wrapper/wrapper_device.c
++++ b/src/vulkan/wrapper/wrapper_device.c
+@@ -75,6 +75,12 @@ wrapper_filter_enabled_extensions(const struct wrapper_device *device,
+                                   uint32_t *enable_extension_count,
+                                   const char **enable_extensions)
+ {
++   const struct vk_device_extension_table *base = &device->physical->base_supported_extensions;
++   if (device->vk.enabled_extensions.KHR_load_store_op_none &&
++       !base->KHR_load_store_op_none && base->EXT_load_store_op_none)
++      add_extension(enable_extensions, enable_extension_count,
++                    VK_EXT_LOAD_STORE_OP_NONE_EXTENSION_NAME);
++
+    if (wrapper_uses_robustness2_alias(device))
+       add_extension(enable_extensions, enable_extension_count,
+                     VK_KHR_ROBUSTNESS_2_EXTENSION_NAME);
+@@ -608,6 +614,7 @@ wrapper_fault_addr_type_str(VkDeviceFaultAddressTypeEXT t)
+ static void
+ wrapper_log_device_fault(struct wrapper_device *device)
+ {
++   wrapper_trace_result(VK_ERROR_DEVICE_LOST, "queue submit");
+    PFN_vkGetDeviceFaultInfoEXT get_fault_info =
+       device->dispatch_table.GetDeviceFaultInfoEXT;
+ 
+@@ -704,6 +711,7 @@ wrapper_QueueSubmit(VkQueue _queue, uint32_t submitCount,
+    result = queue->device->dispatch_table.QueueSubmit(
+       queue->dispatch_handle, submitCount, wrapper_submits, fence);
+ 
++   WRAPPER_TRACE(RENDERING, "vkQueueSubmit count=%u result=%d", submitCount, result);
+    if (result == VK_ERROR_DEVICE_LOST)
+       wrapper_log_device_fault(queue->device);
+ 
+@@ -712,7 +720,6 @@ wrapper_QueueSubmit(VkQueue _queue, uint32_t submitCount,
+    if (command_buffers != stack_command_buffers)
+       free(command_buffers);
+ 
+-   WRAPPER_TRACE(RENDERING, "vkQueueSubmit count=%u result=%d", submitCount, result);
+    return result;
+ }
+ 
+@@ -827,9 +834,9 @@ wrapper_QueueSubmit2(VkQueue _queue, uint32_t submitCount,
+ 
+    if (!queue->device->has_queue_submit2) {
+       result = wrapper_queue_submit2_emulated(queue, submitCount, pSubmits, fence);
++      WRAPPER_TRACE(RENDERING, "vkQueueSubmit2 count=%u result=%d", submitCount, result);
+       if (result == VK_ERROR_DEVICE_LOST)
+          wrapper_log_device_fault(queue->device);
+-      WRAPPER_TRACE(RENDERING, "vkQueueSubmit2 count=%u result=%d", submitCount, result);
+       return result;
+    }
+ 
+@@ -869,6 +876,7 @@ wrapper_QueueSubmit2(VkQueue _queue, uint32_t submitCount,
+    result = queue->device->dispatch_table.QueueSubmit2(
+       queue->dispatch_handle, submitCount, wrapper_submits, fence);
+ 
++   WRAPPER_TRACE(RENDERING, "vkQueueSubmit2 count=%u result=%d", submitCount, result);
+    if (result == VK_ERROR_DEVICE_LOST)
+       wrapper_log_device_fault(queue->device);
+ 
+@@ -877,7 +885,6 @@ wrapper_QueueSubmit2(VkQueue _queue, uint32_t submitCount,
+    if (command_buffers != stack_command_buffers)
+       free(command_buffers);
+ 
+-   WRAPPER_TRACE(RENDERING, "vkQueueSubmit2 count=%u result=%d", submitCount, result);
+    return result;
+ }
+ 
+diff --git a/src/vulkan/wrapper/wrapper_device_memory.c b/src/vulkan/wrapper/wrapper_device_memory.c
+index d3b02fb..14ba179 100644
+--- a/src/vulkan/wrapper/wrapper_device_memory.c
++++ b/src/vulkan/wrapper/wrapper_device_memory.c
+@@ -643,7 +643,7 @@ wrapper_AllocateMemory(VkDevice _device,
+    if (result == VK_SUCCESS && device->budget_table)
+       wrapper_budget_track(device, pAllocateInfo, *pMemory);
+ 
+-   return result;
++   return wrapper_trace_result(result, "vkAllocateMemory");
+ }
+ 
+ VKAPI_ATTR void VKAPI_CALL
+diff --git a/src/vulkan/wrapper/wrapper_log.c b/src/vulkan/wrapper/wrapper_log.c
+index 7cfae0e..5256f2f 100644
+--- a/src/vulkan/wrapper/wrapper_log.c
++++ b/src/vulkan/wrapper/wrapper_log.c
+@@ -183,7 +183,7 @@ write_to_logfile(const char *fmt, const char *level, ...)
+ unsigned wrapper_trace_mask;
+ static atomic_uint trace_remaining;
+ 
+-int
++static int
+ wrapper_trace_take(void)
+ {
+    unsigned n = atomic_load_explicit(&trace_remaining, memory_order_relaxed);
+@@ -196,6 +196,56 @@ wrapper_trace_take(void)
+    return 0;
+ }
+ 
++/* Process-wide, independent of the live trace budget. No disk I/O until loss. */
++unsigned wrapper_history_size;
++typedef char history_line[384];
++static history_line *history;
++static unsigned history_head, history_count;
++static pthread_mutex_t history_lock = PTHREAD_MUTEX_INITIALIZER;
++
++void
++wrapper_trace_emit(unsigned category, const char *fmt, ...)
++{
++   const int live = (wrapper_trace_mask & category) && wrapper_trace_take();
++   if (!live && !wrapper_history_size)
++      return;
++   history_line line;
++   va_list args;
++   va_start(args, fmt);
++   vsnprintf(line, sizeof(line), fmt, args);
++   va_end(args);
++   if (wrapper_history_size) {
++      pthread_mutex_lock(&history_lock);
++      snprintf(history[history_head], sizeof(history_line), "%s", line);
++      history_head = (history_head + 1) % wrapper_history_size;
++      if (history_count < wrapper_history_size)
++         history_count++;
++      pthread_mutex_unlock(&history_lock);
++   }
++   if (live)
++      write_to_logfile("%s", "trace", line);
++}
++
++VkResult
++wrapper_trace_result(VkResult result, const char *operation)
++{
++   if (result != VK_ERROR_DEVICE_LOST || !wrapper_history_size)
++      return result;
++   pthread_mutex_lock(&history_lock);
++   if (history_count) {
++      write_to_logfile("VK_ERROR_DEVICE_LOST at %s, last %u events",
++                       "history", operation, history_count);
++      while (history_count) {
++         unsigned i = (history_head + wrapper_history_size - history_count)
++                      % wrapper_history_size;
++         write_to_logfile("%s", "history", history[i]);
++         history_count--;
++      }
++   }
++   pthread_mutex_unlock(&history_lock);
++   return result;
++}
++
+ static void
+ init_logging_once(void)
+ {
+@@ -222,7 +272,19 @@ init_logging_once(void)
+       else
+          atomic_store(&trace_remaining, n > 100000 ? 100000 : (unsigned)n);
+    }
+-   if (!wrapper_log_mask && !wrapper_trace_mask)
++   const char *enable = getenv("WRAPPER_TRACE_HISTORY");
++   if (enable && !strcmp(enable, "1")) {
++      const char *value = getenv("WRAPPER_TRACE_HISTORY_SIZE");
++      long n = value ? strtol(value, NULL, 10) : 128;
++      if (n > 0) {
++         unsigned count = n > 1024 ? 1024 : (unsigned)n;
++         history = calloc(count, sizeof(history_line));
++         if (history)
++            wrapper_history_size = count;
++      }
++   }
++   if (!wrapper_log_mask && !wrapper_trace_mask && !wrapper_history_size &&
++       !getenv("WRAPPER_LOG_EXTENSIONS"))
+       return;
+ 
+    create_folder(WRAPPER_DIR);
+diff --git a/src/vulkan/wrapper/wrapper_log.h b/src/vulkan/wrapper/wrapper_log.h
+index 595b9b7..000ee5e 100644
+--- a/src/vulkan/wrapper/wrapper_log.h
++++ b/src/vulkan/wrapper/wrapper_log.h
+@@ -27,11 +27,16 @@ enum wrapper_trace_category {
+ };
+ 
+ extern unsigned wrapper_trace_mask;
+-int wrapper_trace_take(void);
+-
+-#define WRAPPER_TRACE(category, fmt, ...) do { \
+-   if ((wrapper_trace_mask & WRAPPER_TRACE_##category) && wrapper_trace_take()) \
+-      write_to_logfile(fmt, "trace", ##__VA_ARGS__); \
++extern unsigned wrapper_history_size;
++void wrapper_trace_emit(unsigned category, const char *fmt, ...)
++   __attribute__((format(printf, 2, 3)));
++VkResult wrapper_trace_result(VkResult result, const char *operation);
++
++#define WRAPPER_TRACE_ACTIVE(category) \
++   ((wrapper_trace_mask & WRAPPER_TRACE_##category) || wrapper_history_size)
++#define WRAPPER_TRACE(category, ...) do { \
++   if (WRAPPER_TRACE_ACTIVE(category)) \
++      wrapper_trace_emit(WRAPPER_TRACE_##category, __VA_ARGS__); \
+ } while (0)
+ 
+ void
+diff --git a/src/vulkan/wrapper/wrapper_physical_device.c b/src/vulkan/wrapper/wrapper_physical_device.c
+index 3a04e4c..6eac513 100644
+--- a/src/vulkan/wrapper/wrapper_physical_device.c
++++ b/src/vulkan/wrapper/wrapper_physical_device.c
+@@ -297,6 +297,18 @@ wrapper_setup_device_extensions(struct wrapper_physical_device *pdevice)
+       return result;
+    }
+ 
++   if (debug_get_bool_option("WRAPPER_LOG_EXTENSIONS", false)) {
++      const VkPhysicalDeviceProperties *props = &pdevice->properties2.properties;
++      write_to_logfile("GPU=%s vendor=%#x device=%#x driver=%#x Vulkan=%u.%u.%u native=%u",
++                       "extensions", props->deviceName, props->vendorID, props->deviceID,
++                       props->driverVersion, VK_API_VERSION_MAJOR(props->apiVersion),
++                       VK_API_VERSION_MINOR(props->apiVersion),
++                       VK_API_VERSION_PATCH(props->apiVersion), pdevice_extension_count);
++      for (uint32_t i = 0; i < pdevice_extension_count; ++i)
++         write_to_logfile("%s revision=%u", "extensions",
++                          pdevice_extensions[i].extensionName, pdevice_extensions[i].specVersion);
++   }
++
+    *exts = wrapper_device_extensions;
+    for (int i = 0; i < VK_DEVICE_EXTENSION_COUNT; i++)
+       pdevice->extension_versions[i] = vk_device_extensions[i].specVersion;
+@@ -325,6 +337,13 @@ wrapper_setup_device_extensions(struct wrapper_physical_device *pdevice)
+ 
+    free(pdevice_extensions);
+ 
++   /* KHR promotes the identical EXT enum values. No fallback to LOAD/STORE. */
++   if (!exts->KHR_load_store_op_none && exts->EXT_load_store_op_none &&
++       debug_get_bool_option("WRAPPER_EMULATE_LOAD_STORE_OP_NONE", true)) {
++      exts->KHR_load_store_op_none = true;
++      WRAPPER_LOG(info, "Providing VK_KHR_load_store_op_none via EXT");
++   }
++
+    /* EXT and KHR use the same feature/property structures and semantics. */
+    if (exts->KHR_robustness2)
+       exts->EXT_robustness2 = true;
+@@ -732,6 +751,9 @@ wrapper_physical_device_init(struct wrapper_instance *instance,
+    struct vk_device_extension_table visible_extensions = *wsi_exts;
+    struct vk_device_extension_table *exts = &visible_extensions;
+    wrapper_apply_device_extension_blacklist(exts);
++   if (!pdevice->base_supported_extensions.KHR_load_store_op_none &&
++       !exts->EXT_load_store_op_none)
++      exts->KHR_load_store_op_none = false;
+    if (!exts->EXT_memory_budget)
+       pdevice->emulate_memory_budget = false;
+ 
+diff --git a/src/vulkan/wrapper/wrapper_pipeline_cache.c b/src/vulkan/wrapper/wrapper_pipeline_cache.c
+index 6a8e970..7f7f573 100755
+--- a/src/vulkan/wrapper/wrapper_pipeline_cache.c
++++ b/src/vulkan/wrapper/wrapper_pipeline_cache.c
+@@ -55,6 +55,7 @@
+ 
+ #include "wrapper_private.h"
+ #include "wrapper_log.h"
++#include "vk_util.h"
+ #include "wrapper_entrypoints.h"
+ #include "util/macros.h"
+ #include "util/os_time.h"
+@@ -1054,6 +1055,40 @@ wrapper_MergePipelineCaches(VkDevice _device, VkPipelineCache dstCache,
+    return res;
+ }
+ 
++static void
++trace_graphics_info(const VkGraphicsPipelineCreateInfo *ci, uint32_t i)
++{
++   const VkPipelineRenderingCreateInfo *r =
++      vk_find_struct_const(ci->pNext, PIPELINE_RENDERING_CREATE_INFO);
++   const bool dynamic = !ci->renderPass && r;
++   VkShaderStageFlags stages = 0;
++   for (uint32_t j = 0; j < ci->stageCount; ++j)
++      stages |= ci->pStages[j].stage;
++
++   /* Partial pipeline libraries may leave unrelated state pointers undefined. */
++   const bool complete = !vk_find_struct_const(ci->pNext, GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT) &&
++                         !vk_find_struct_const(ci->pNext, PIPELINE_LIBRARY_CREATE_INFO_KHR);
++   const bool vertex = complete && (stages & VK_SHADER_STAGE_VERTEX_BIT);
++   const bool raster = complete && ci->pRasterizationState &&
++                       !ci->pRasterizationState->rasterizerDiscardEnable;
++   if (dynamic && raster && r->pColorAttachmentFormats) {
++      for (uint32_t j = 1; j < r->colorAttachmentCount && j < 8; ++j)
++         WRAPPER_TRACE(PIPELINES, "graphics[%u] color[%u]=%d", i, j,
++                       r->pColorAttachmentFormats[j]);
++   }
++   WRAPPER_TRACE(PIPELINES,
++                 "graphics[%u] stages=%#x flags=%#x pass=%p subpass=%u topology=%d "
++                 "samples=%u dynamic=%d colors=%u first=%d depth=%d stencil=%d",
++                 i, stages, ci->flags, (void *)(uintptr_t)ci->renderPass, ci->subpass,
++                 vertex && ci->pInputAssemblyState ? (int)ci->pInputAssemblyState->topology : -1,
++                 raster && ci->pMultisampleState ? (unsigned)ci->pMultisampleState->rasterizationSamples : 0,
++                 dynamic, dynamic ? r->colorAttachmentCount : 0,
++                 dynamic && raster && r->colorAttachmentCount && r->pColorAttachmentFormats
++                    ? (int)r->pColorAttachmentFormats[0] : 0,
++                 dynamic ? r->depthAttachmentFormat : 0,
++                 dynamic ? r->stencilAttachmentFormat : 0);
++}
++
+ VKAPI_ATTR VkResult VKAPI_CALL
+ wrapper_CreateGraphicsPipelines(VkDevice _device, VkPipelineCache pipelineCache,
+                                 uint32_t createInfoCount,
+@@ -1064,10 +1099,15 @@ wrapper_CreateGraphicsPipelines(VkDevice _device, VkPipelineCache pipelineCache,
+    VK_FROM_HANDLE(wrapper_device, device, _device);
+    struct wrapper_pipeline_cache_state *st = device->pipeline_cache;
+ 
++   if (WRAPPER_TRACE_ACTIVE(PIPELINES)) {
++      for (uint32_t i = 0; i < createInfoCount; ++i)
++         trace_graphics_info(&pCreateInfos[i], i);
++   }
+    if (st) {
+       pipelineCache = wpc_resolve_cache(st, pipelineCache);
+       wpc_begin_use(st);
+    }
++   const int64_t start = WRAPPER_TRACE_ACTIVE(PIPELINES) ? os_time_get_nano() : 0;
+    VkResult res = device->dispatch_table.CreateGraphicsPipelines(
+       device->dispatch_handle, pipelineCache, createInfoCount, pCreateInfos,
+       pAllocator, pPipelines);
+@@ -1077,9 +1117,9 @@ wrapper_CreateGraphicsPipelines(VkDevice _device, VkPipelineCache pipelineCache,
+          changed = pPipelines[i] != VK_NULL_HANDLE;
+       wpc_end_use(st, pipelineCache, changed);
+    }
+-   WRAPPER_TRACE(PIPELINES, "vkCreateGraphicsPipelines count=%u result=%d",
+-                 createInfoCount, res);
+-   return res;
++   WRAPPER_TRACE(PIPELINES, "vkCreateGraphicsPipelines count=%u result=%d us=%lld",
++                 createInfoCount, res, (long long)((os_time_get_nano() - start) / 1000));
++   return wrapper_trace_result(res, "vkCreateGraphicsPipelines");
+ }
+ 
+ VKAPI_ATTR VkResult VKAPI_CALL
+@@ -1092,10 +1132,17 @@ wrapper_CreateComputePipelines(VkDevice _device, VkPipelineCache pipelineCache,
+    VK_FROM_HANDLE(wrapper_device, device, _device);
+    struct wrapper_pipeline_cache_state *st = device->pipeline_cache;
+ 
++   if (WRAPPER_TRACE_ACTIVE(PIPELINES)) {
++      for (uint32_t i = 0; i < createInfoCount; ++i)
++         WRAPPER_TRACE(PIPELINES, "compute[%u] flags=%#x layout=%p module=%p",
++                       i, pCreateInfos[i].flags, (void *)(uintptr_t)pCreateInfos[i].layout,
++                       (void *)(uintptr_t)pCreateInfos[i].stage.module);
++   }
+    if (st) {
+       pipelineCache = wpc_resolve_cache(st, pipelineCache);
+       wpc_begin_use(st);
+    }
++   const int64_t start = WRAPPER_TRACE_ACTIVE(PIPELINES) ? os_time_get_nano() : 0;
+    VkResult res = device->dispatch_table.CreateComputePipelines(
+       device->dispatch_handle, pipelineCache, createInfoCount, pCreateInfos,
+       pAllocator, pPipelines);
+@@ -1105,7 +1152,7 @@ wrapper_CreateComputePipelines(VkDevice _device, VkPipelineCache pipelineCache,
+          changed = pPipelines[i] != VK_NULL_HANDLE;
+       wpc_end_use(st, pipelineCache, changed);
+    }
+-   WRAPPER_TRACE(PIPELINES, "vkCreateComputePipelines count=%u result=%d",
+-                 createInfoCount, res);
+-   return res;
++   WRAPPER_TRACE(PIPELINES, "vkCreateComputePipelines count=%u result=%d us=%lld",
++                 createInfoCount, res, (long long)((os_time_get_nano() - start) / 1000));
++   return wrapper_trace_result(res, "vkCreateComputePipelines");
+ }

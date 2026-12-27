@@ -53,6 +53,7 @@
 #define XXH_STATIC_LINKING_ONLY
 #define XXH_IMPLEMENTATION
 #include "util/xxhash.h"
+#include "wrapper_bcn_cache.h"
 
 #define BCDEC_BC4BC5_PRECISE
 #define BCDEC_IMPLEMENTATION
@@ -807,7 +808,7 @@ wrapper_CreateImage(VkDevice _device,
          track_external_resource(device, &device->external_images,
                                  (uint64_t)(uintptr_t)*pImage, ext->handleTypes);
    }
-   return result;
+   return wrapper_trace_result(result, "vkCreateImage");
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -1161,7 +1162,7 @@ struct bcn_options {
    bool mark;
    bool no_threads;
    bool use_cache;
-   const char *cache_path;
+   struct bcn_disk_cache cache;
 };
 
 static struct bcn_options bcn_options;
@@ -1173,18 +1174,26 @@ bcn_init_options(void)
    bcn_options.mark = debug_get_bool_option("WRAPPER_MARK_BCN", false);
    bcn_options.no_threads = debug_get_bool_option("WRAPPER_NO_BCN_THREAD", false);
    bcn_options.use_cache = debug_get_bool_option("WRAPPER_USE_BCN_CACHE", false);
-   bcn_options.cache_path = getenv("WRAPPER_CACHE_PATH");
-   if (bcn_options.use_cache &&
-       (!bcn_options.cache_path || !*bcn_options.cache_path)) {
-      WRAPPER_LOG(info, "BCn: WRAPPER_CACHE_PATH not set, cache disabled");
-      bcn_options.use_cache = false;
-   }
-   if (bcn_options.use_cache) {
-      /* The old code created a hardcoded com.winlator.cmod path instead */
-      mode_t old_mask = umask(0);
-      mkdir(bcn_options.cache_path, 0770);
-      umask(old_mask);
-   }
+   if (!bcn_options.use_cache)
+      return;
+   bcn_options.use_cache = false;
+   const char *path = getenv("WRAPPER_CACHE_PATH");
+   int64_t limit = debug_get_num_option("WRAPPER_BCN_CACHE_MB", 1024);
+   int64_t reserve = debug_get_num_option("WRAPPER_BCN_CACHE_MIN_FREE_MB", 2048);
+   if (!path || !*path || limit <= 0)
+      return;
+   mkdir(path, 0770);
+   int parent = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+   if (parent < 0)
+      return;
+   mkdirat(parent, "wrapper-bcn-v1", 0700);
+   struct bcn_disk_cache *c = &bcn_options.cache;
+   c->dir = openat(parent, "wrapper-bcn-v1",
+                   O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+   close(parent);
+   c->limit = (uint64_t)MIN2(limit, 1048576) << 20;
+   c->reserve = (uint64_t)CLAMP(reserve, 0, 1048576) << 20;
+   bcn_options.use_cache = c->dir >= 0;
 }
 
 static const struct bcn_options *
@@ -1192,50 +1201,6 @@ bcn_get_options(void)
 {
    call_once(&bcn_options_once, bcn_init_options);
    return &bcn_options;
-}
-
-static void
-bcn_cache_name(char *buf, size_t size, const struct bcn_options *options,
-               uint64_t hash, VkFormat format, uint32_t w, uint32_t h,
-               uint32_t slices)
-{
-   snprintf(buf, size, "%s/%s_%016llx_%d_%ux%ux%u.bcn", options->cache_path,
-            get_executable_name(), (unsigned long long)hash, format, w, h,
-            slices);
-}
-
-static bool
-bcn_cache_load(const char *name, uint8_t *dst, size_t size)
-{
-   FILE *fp = fopen(name, "rb");
-   if (!fp)
-      return false;
-   size_t read = fread(dst, 1, size, fp);
-   fclose(fp);
-   if (read == size)
-      return true;
-   unlink(name);
-   return false;
-}
-
-static void
-bcn_cache_store(const char *name, const uint8_t *src, size_t size)
-{
-   char tmp[PATH_MAX];
-   snprintf(tmp, sizeof(tmp), "%s.XXXXXX", name);
-   int fd = mkstemp(tmp);
-   if (fd < 0)
-      return;
-   FILE *fp = fdopen(fd, "wb");
-   if (!fp) {
-      close(fd);
-      unlink(tmp);
-      return;
-   }
-   size_t written = fwrite(src, 1, size, fp);
-   fclose(fp);
-   if (written != size || rename(tmp, name) != 0)
-      unlink(tmp);
 }
 
 static void
@@ -1354,15 +1319,15 @@ bcn_decode_region(const struct bcn_options *options,
    const bool contiguous =
       region->src_row_pitch == DIV_ROUND_UP(region->width, 4) * bcn_block_size(format) &&
       (region->slices == 1 || region->src_slice_pitch == packed_slice);
-   char cache_name[PATH_MAX];
+   char cache_name[21];
    bool use_cache = options->use_cache && contiguous;
 
    if (use_cache) {
       const size_t src_size = packed_slice * region->slices;
-      bcn_cache_name(cache_name, sizeof(cache_name), options,
-                     XXH64(src, src_size, 0), format, region->width,
-                     region->height, region->slices);
-      if (bcn_cache_load(cache_name, dst, region->dst_size)) {
+      const uint32_t key[] = {format, region->width, region->height, region->slices};
+      uint64_t hash = XXH64(src, src_size, XXH64(key, sizeof(key), 0));
+      snprintf(cache_name, sizeof(cache_name), "%016llx.bcn", (unsigned long long)hash);
+      if (bcn_cache_load(options->cache.dir, cache_name, dst, region->dst_size)) {
          WRAPPER_LOG(bcn, "Restored %ux%u BCn %d texture from %s",
                      region->width, region->height, format, cache_name);
          return;
@@ -1379,7 +1344,7 @@ bcn_decode_region(const struct bcn_options *options,
    }
 
    if (use_cache)
-      bcn_cache_store(cache_name, dst, region->dst_size);
+      bcn_cache_store(&bcn_options.cache, cache_name, dst, region->dst_size);
 }
 
 /* ------------------------------------------------------------------------ */

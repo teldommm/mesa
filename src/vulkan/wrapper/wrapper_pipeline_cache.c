@@ -55,6 +55,7 @@
 
 #include "wrapper_private.h"
 #include "wrapper_log.h"
+#include "vk_util.h"
 #include "wrapper_entrypoints.h"
 #include "util/macros.h"
 #include "util/os_time.h"
@@ -1054,6 +1055,40 @@ wrapper_MergePipelineCaches(VkDevice _device, VkPipelineCache dstCache,
    return res;
 }
 
+static void
+trace_graphics_info(const VkGraphicsPipelineCreateInfo *ci, uint32_t i)
+{
+   const VkPipelineRenderingCreateInfo *r =
+      vk_find_struct_const(ci->pNext, PIPELINE_RENDERING_CREATE_INFO);
+   const bool dynamic = !ci->renderPass && r;
+   VkShaderStageFlags stages = 0;
+   for (uint32_t j = 0; j < ci->stageCount; ++j)
+      stages |= ci->pStages[j].stage;
+
+   /* Partial pipeline libraries may leave unrelated state pointers undefined. */
+   const bool complete = !vk_find_struct_const(ci->pNext, GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT) &&
+                         !vk_find_struct_const(ci->pNext, PIPELINE_LIBRARY_CREATE_INFO_KHR);
+   const bool vertex = complete && (stages & VK_SHADER_STAGE_VERTEX_BIT);
+   const bool raster = complete && ci->pRasterizationState &&
+                       !ci->pRasterizationState->rasterizerDiscardEnable;
+   if (dynamic && raster && r->pColorAttachmentFormats) {
+      for (uint32_t j = 1; j < r->colorAttachmentCount && j < 8; ++j)
+         WRAPPER_TRACE(PIPELINES, "graphics[%u] color[%u]=%d", i, j,
+                       r->pColorAttachmentFormats[j]);
+   }
+   WRAPPER_TRACE(PIPELINES,
+                 "graphics[%u] stages=%#x flags=%#x pass=%p subpass=%u topology=%d "
+                 "samples=%u dynamic=%d colors=%u first=%d depth=%d stencil=%d",
+                 i, stages, ci->flags, (void *)(uintptr_t)ci->renderPass, ci->subpass,
+                 vertex && ci->pInputAssemblyState ? (int)ci->pInputAssemblyState->topology : -1,
+                 raster && ci->pMultisampleState ? (unsigned)ci->pMultisampleState->rasterizationSamples : 0,
+                 dynamic, dynamic ? r->colorAttachmentCount : 0,
+                 dynamic && raster && r->colorAttachmentCount && r->pColorAttachmentFormats
+                    ? (int)r->pColorAttachmentFormats[0] : 0,
+                 dynamic ? r->depthAttachmentFormat : 0,
+                 dynamic ? r->stencilAttachmentFormat : 0);
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 wrapper_CreateGraphicsPipelines(VkDevice _device, VkPipelineCache pipelineCache,
                                 uint32_t createInfoCount,
@@ -1064,10 +1099,15 @@ wrapper_CreateGraphicsPipelines(VkDevice _device, VkPipelineCache pipelineCache,
    VK_FROM_HANDLE(wrapper_device, device, _device);
    struct wrapper_pipeline_cache_state *st = device->pipeline_cache;
 
+   if (WRAPPER_TRACE_ACTIVE(PIPELINES)) {
+      for (uint32_t i = 0; i < createInfoCount; ++i)
+         trace_graphics_info(&pCreateInfos[i], i);
+   }
    if (st) {
       pipelineCache = wpc_resolve_cache(st, pipelineCache);
       wpc_begin_use(st);
    }
+   const int64_t start = WRAPPER_TRACE_ACTIVE(PIPELINES) ? os_time_get_nano() : 0;
    VkResult res = device->dispatch_table.CreateGraphicsPipelines(
       device->dispatch_handle, pipelineCache, createInfoCount, pCreateInfos,
       pAllocator, pPipelines);
@@ -1077,9 +1117,9 @@ wrapper_CreateGraphicsPipelines(VkDevice _device, VkPipelineCache pipelineCache,
          changed = pPipelines[i] != VK_NULL_HANDLE;
       wpc_end_use(st, pipelineCache, changed);
    }
-   WRAPPER_TRACE(PIPELINES, "vkCreateGraphicsPipelines count=%u result=%d",
-                 createInfoCount, res);
-   return res;
+   WRAPPER_TRACE(PIPELINES, "vkCreateGraphicsPipelines count=%u result=%d us=%lld",
+                 createInfoCount, res, (long long)((os_time_get_nano() - start) / 1000));
+   return wrapper_trace_result(res, "vkCreateGraphicsPipelines");
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -1092,10 +1132,17 @@ wrapper_CreateComputePipelines(VkDevice _device, VkPipelineCache pipelineCache,
    VK_FROM_HANDLE(wrapper_device, device, _device);
    struct wrapper_pipeline_cache_state *st = device->pipeline_cache;
 
+   if (WRAPPER_TRACE_ACTIVE(PIPELINES)) {
+      for (uint32_t i = 0; i < createInfoCount; ++i)
+         WRAPPER_TRACE(PIPELINES, "compute[%u] flags=%#x layout=%p module=%p",
+                       i, pCreateInfos[i].flags, (void *)(uintptr_t)pCreateInfos[i].layout,
+                       (void *)(uintptr_t)pCreateInfos[i].stage.module);
+   }
    if (st) {
       pipelineCache = wpc_resolve_cache(st, pipelineCache);
       wpc_begin_use(st);
    }
+   const int64_t start = WRAPPER_TRACE_ACTIVE(PIPELINES) ? os_time_get_nano() : 0;
    VkResult res = device->dispatch_table.CreateComputePipelines(
       device->dispatch_handle, pipelineCache, createInfoCount, pCreateInfos,
       pAllocator, pPipelines);
@@ -1105,7 +1152,7 @@ wrapper_CreateComputePipelines(VkDevice _device, VkPipelineCache pipelineCache,
          changed = pPipelines[i] != VK_NULL_HANDLE;
       wpc_end_use(st, pipelineCache, changed);
    }
-   WRAPPER_TRACE(PIPELINES, "vkCreateComputePipelines count=%u result=%d",
-                 createInfoCount, res);
-   return res;
+   WRAPPER_TRACE(PIPELINES, "vkCreateComputePipelines count=%u result=%d us=%lld",
+                 createInfoCount, res, (long long)((os_time_get_nano() - start) / 1000));
+   return wrapper_trace_result(res, "vkCreateComputePipelines");
 }

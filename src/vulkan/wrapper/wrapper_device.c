@@ -75,6 +75,12 @@ wrapper_filter_enabled_extensions(const struct wrapper_device *device,
                                   uint32_t *enable_extension_count,
                                   const char **enable_extensions)
 {
+   const struct vk_device_extension_table *base = &device->physical->base_supported_extensions;
+   if (device->vk.enabled_extensions.KHR_load_store_op_none &&
+       !base->KHR_load_store_op_none && base->EXT_load_store_op_none)
+      add_extension(enable_extensions, enable_extension_count,
+                    VK_EXT_LOAD_STORE_OP_NONE_EXTENSION_NAME);
+
    if (wrapper_uses_robustness2_alias(device))
       add_extension(enable_extensions, enable_extension_count,
                     VK_KHR_ROBUSTNESS_2_EXTENSION_NAME);
@@ -608,6 +614,7 @@ wrapper_fault_addr_type_str(VkDeviceFaultAddressTypeEXT t)
 static void
 wrapper_log_device_fault(struct wrapper_device *device)
 {
+   wrapper_trace_result(VK_ERROR_DEVICE_LOST, "queue submit");
    PFN_vkGetDeviceFaultInfoEXT get_fault_info =
       device->dispatch_table.GetDeviceFaultInfoEXT;
 
@@ -704,6 +711,7 @@ wrapper_QueueSubmit(VkQueue _queue, uint32_t submitCount,
    result = queue->device->dispatch_table.QueueSubmit(
       queue->dispatch_handle, submitCount, wrapper_submits, fence);
 
+   WRAPPER_TRACE(RENDERING, "vkQueueSubmit count=%u result=%d", submitCount, result);
    if (result == VK_ERROR_DEVICE_LOST)
       wrapper_log_device_fault(queue->device);
 
@@ -712,7 +720,6 @@ wrapper_QueueSubmit(VkQueue _queue, uint32_t submitCount,
    if (command_buffers != stack_command_buffers)
       free(command_buffers);
 
-   WRAPPER_TRACE(RENDERING, "vkQueueSubmit count=%u result=%d", submitCount, result);
    return result;
 }
 
@@ -827,9 +834,9 @@ wrapper_QueueSubmit2(VkQueue _queue, uint32_t submitCount,
 
    if (!queue->device->has_queue_submit2) {
       result = wrapper_queue_submit2_emulated(queue, submitCount, pSubmits, fence);
+      WRAPPER_TRACE(RENDERING, "vkQueueSubmit2 count=%u result=%d", submitCount, result);
       if (result == VK_ERROR_DEVICE_LOST)
          wrapper_log_device_fault(queue->device);
-      WRAPPER_TRACE(RENDERING, "vkQueueSubmit2 count=%u result=%d", submitCount, result);
       return result;
    }
 
@@ -869,6 +876,7 @@ wrapper_QueueSubmit2(VkQueue _queue, uint32_t submitCount,
    result = queue->device->dispatch_table.QueueSubmit2(
       queue->dispatch_handle, submitCount, wrapper_submits, fence);
 
+   WRAPPER_TRACE(RENDERING, "vkQueueSubmit2 count=%u result=%d", submitCount, result);
    if (result == VK_ERROR_DEVICE_LOST)
       wrapper_log_device_fault(queue->device);
 
@@ -877,7 +885,6 @@ wrapper_QueueSubmit2(VkQueue _queue, uint32_t submitCount,
    if (command_buffers != stack_command_buffers)
       free(command_buffers);
 
-   WRAPPER_TRACE(RENDERING, "vkQueueSubmit2 count=%u result=%d", submitCount, result);
    return result;
 }
 
