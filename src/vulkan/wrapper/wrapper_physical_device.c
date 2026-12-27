@@ -17,6 +17,7 @@
 #include "vk_physical_device.h"
 #include "vk_util.h"
 #include "wsi_common.h"
+#include "util/log.h"
 #include "util/macros.h"
 #include "util/os_misc.h"
 #include "util/os_time.h"
@@ -793,7 +794,32 @@ wrapper_physical_device_init(struct wrapper_instance *instance,
     * buffers, see get_sorted_vk_formats() in wsi_common_x11.c.  RGBA8 on every driver unless
     * WRAPPER_SURFACE_FORMAT=bgra8. */
    const char *wrapper_surface_format = getenv("WRAPPER_SURFACE_FORMAT");
-   const bool wrapper_bgra = wrapper_surface_format && !strcmp(wrapper_surface_format, "bgra8");
+   bool wrapper_bgra = wrapper_surface_format && !strcmp(wrapper_surface_format, "bgra8");
+#ifdef VK_WSI_ANDROID_AHB
+   /* Only opt in if the host can consume either order. Vulkan cannot
+    * discover the emulator's pixmap interpretation. */
+   if (wrapper_surface_format && !strcmp(wrapper_surface_format, "auto") &&
+       !pdevice->wsi_device.needs_blit && !pdevice->wsi_device.sw) {
+      VkImageCreateInfo probe = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+         .imageType = VK_IMAGE_TYPE_2D,
+         .format = VK_FORMAT_R8G8B8A8_UNORM,
+         .extent = { 1, 1, 1 },
+         .mipLevels = 1, .arrayLayers = 1,
+         .samples = VK_SAMPLE_COUNT_1_BIT,
+         .tiling = VK_IMAGE_TILING_OPTIMAL,
+         .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+         .flags = VK_IMAGE_CREATE_ALIAS_BIT,
+      };
+      if (wsi_android_check_import(&pdevice->wsi_device, &probe) ==
+          VK_ERROR_FORMAT_NOT_SUPPORTED) {
+         probe.format = VK_FORMAT_B8G8R8A8_UNORM;
+         wrapper_bgra = wsi_android_check_import(&pdevice->wsi_device, &probe) == VK_SUCCESS;
+      }
+      if (pdevice->wsi_device.android_log_swapchain)
+         mesa_logi("wsi: auto surface format %s", wrapper_bgra ? "bgra8" : "rgba8");
+   }
+#endif
    pdevice->wsi_device.force_rgba8_unorm_first = !wrapper_bgra;
    pdevice->wsi_device.force_bgra8_unorm_first = wrapper_bgra;
 

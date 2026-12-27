@@ -231,6 +231,8 @@ wrapper_allocate_memory_dmaheap(struct wrapper_device *device,
     * be imported into it. */
    uint32_t memory_type_index = pAllocateInfo->memoryTypeIndex;
    if (!(memory_fd_props.memoryTypeBits & (1u << memory_type_index))) {
+      if (vk_find_struct_const(pAllocateInfo->pNext, MEMORY_DEDICATED_ALLOCATE_INFO))
+         return VK_ERROR_INVALID_EXTERNAL_HANDLE;
       memory_type_index = wrapper_select_allowed_memory_type(device,
          memory_fd_props.memoryTypeBits,
          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
@@ -444,18 +446,22 @@ wrapper_device_memory_lookup(struct wrapper_device *device,
    return mem;
 }
 
-static void
-unlink_struct(VkMemoryAllocateInfo *alloc_info, VkStructureType sType)
+/* Called with resource_mutex held. Do not edit the application's pNext
+ * chain. An ordinary or untracked dedicated resource stays with the ICD. */
+static VkExternalMemoryHandleTypeFlags
+dedicated_handle_types(struct wrapper_device *device,
+                       const VkMemoryDedicatedAllocateInfo *dedicated)
 {
-   VkBaseOutStructure *prev = (VkBaseOutStructure *)alloc_info;
-   vk_foreach_struct(s, (void *)alloc_info->pNext) {
-      if (s->sType == sType) {
-         /* Note: may modify a struct owned by the application */
-         prev->pNext = s->pNext;
-         return;
-      }
-      prev = s;
-   }
+   if (!dedicated)
+      return UINT32_MAX;
+
+   if (dedicated->image && device->external_images)
+      return (uintptr_t)_mesa_hash_table_u64_search(device->external_images,
+                                                    (uint64_t)(uintptr_t)dedicated->image);
+   if (dedicated->buffer && device->external_buffers)
+      return (uintptr_t)_mesa_hash_table_u64_search(device->external_buffers,
+                                                    (uint64_t)(uintptr_t)dedicated->buffer);
+   return 0;
 }
 
 static VkResult
@@ -488,16 +494,26 @@ wrapper_allocate_memory(VkDevice _device,
        vk_find_struct_const(pAllocateInfo, EXPORT_MEMORY_ALLOCATE_INFO))
       goto fallback;
 
-   WRAPPER_LOG(info, "Emulating vkAllocateMemory");
-
-   /* The dedicated resource was not created with external memory: some
-    * mobile drivers reject (or crash on) a dedicated allocation combined with
-    * an import/export, and it's only a hint for host visible memory. */
-   VkMemoryAllocateInfo memory_allocate_info = *pAllocateInfo;
-   unlink_struct(&memory_allocate_info, VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO);
-
+   const VkMemoryDedicatedAllocateInfo *dedicated =
+      vk_find_struct_const(pAllocateInfo->pNext, MEMORY_DEDICATED_ALLOCATE_INFO);
    simple_mtx_lock(&device->resource_mutex);
+   const VkExternalMemoryHandleTypeFlags allowed = dedicated_handle_types(device, dedicated);
+   const char *resource_type = device->physical->resource_type;
+   const VkExternalMemoryHandleTypeFlags dma = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+   const VkExternalMemoryHandleTypeFlags ahb =
+      VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
+   const VkExternalMemoryHandleTypeFlags opaque = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+   const VkExternalMemoryHandleTypeFlags requested =
+      strstr(resource_type, "ahb") ? ahb :
+      strstr(resource_type, "dmabuf") ? dma :
+      strstr(resource_type, "opaque") ? opaque : dma | ahb | opaque;
+   const VkExternalMemoryHandleTypeFlags candidates = allowed & requested;
+   if (!candidates) {
+      simple_mtx_unlock(&device->resource_mutex);
+      goto fallback;
+   }
 
+   WRAPPER_LOG(info, "Emulating vkAllocateMemory (handle mask %#x)", candidates);
    result = wrapper_device_memory_create(device, pAllocator, &mem);
    if (result != VK_SUCCESS) {
       simple_mtx_unlock(&device->resource_mutex);
@@ -506,35 +522,26 @@ wrapper_allocate_memory(VkDevice _device,
 
    mem->alloc_size = pAllocateInfo->allocationSize;
 
-   const char *resource_type = device->physical->resource_type;
-   if (strstr(resource_type, "ahb")) {
-      WRAPPER_LOG(info, "Using AHardwareBuffer memory backend");
-      result = wrapper_allocate_memory_ahardware_buffer(device,
-         &memory_allocate_info, pAllocator, &mem->dispatch_handle, &mem->ahardware_buffer);
-   } else if (strstr(resource_type, "dmabuf")) {
-      WRAPPER_LOG(info, "Using DMABUF memory backend");
-      result = wrapper_allocate_memory_dmaheap(device,
-         &memory_allocate_info, pAllocator, &mem->dispatch_handle, &mem->fd);
-   } else if (strstr(resource_type, "opaque")) {
-      WRAPPER_LOG(info, "Using opaque fd memory backend");
-      result = wrapper_allocate_memory_opaque_fd(device,
-         &memory_allocate_info, pAllocator, &mem->dispatch_handle, &mem->fd);
-   } else {
-      WRAPPER_LOG(info, "Using auto memory backend");
-      result = wrapper_allocate_memory_dmaheap(device,
-         &memory_allocate_info, pAllocator, &mem->dispatch_handle, &mem->fd);
+   result = VK_ERROR_INVALID_EXTERNAL_HANDLE;
 
-      if (result != VK_SUCCESS) {
-         wrapper_device_memory_reset(mem);
-         result = wrapper_allocate_memory_ahardware_buffer(device,
-            &memory_allocate_info, pAllocator, &mem->dispatch_handle, &mem->ahardware_buffer);
-      }
+   if (candidates & dma)
+      result = wrapper_allocate_memory_dmaheap(device, pAllocateInfo, pAllocator,
+                                               &mem->dispatch_handle, &mem->fd);
 
-      if (result != VK_SUCCESS) {
-         wrapper_device_memory_reset(mem);
-         result = wrapper_allocate_memory_opaque_fd(device,
-            &memory_allocate_info, pAllocator, &mem->dispatch_handle, &mem->fd);
-      }
+   if (result != VK_SUCCESS && (candidates & ahb)) {
+      wrapper_device_memory_reset(mem);
+      VkMemoryAllocateInfo export_info = *pAllocateInfo;
+      /* Dedicated AHB image export obtains the size from the image. */
+      if (dedicated && dedicated->image)
+         export_info.allocationSize = 0;
+      result = wrapper_allocate_memory_ahardware_buffer(device, &export_info,
+         pAllocator, &mem->dispatch_handle, &mem->ahardware_buffer);
+   }
+
+   if (result != VK_SUCCESS && (candidates & opaque)) {
+      wrapper_device_memory_reset(mem);
+      result = wrapper_allocate_memory_opaque_fd(device, pAllocateInfo, pAllocator,
+                                                 &mem->dispatch_handle, &mem->fd);
    }
 
    if (result != VK_SUCCESS) {

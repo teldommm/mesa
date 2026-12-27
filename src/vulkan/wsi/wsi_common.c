@@ -97,8 +97,11 @@ wsi_device_init(struct wsi_device *wsi,
    wsi->x11.extra_xwayland_image = device_options->extra_xwayland_image;
    wsi->wayland.disable_timestamps = (WSI_DEBUG & WSI_DEBUG_NOWLTS) != 0;
    wsi->emulate_24as32 = device_options->emulate_24as32;
+   const char *blit_option = getenv("WRAPPER_BLIT");
+   wsi->android_auto_blit = !blit_option || !strcmp(blit_option, "auto");
    wsi->needs_blit = (WSI_DEBUG & WSI_DEBUG_BLIT) != 0 ||
-                     debug_get_bool_option("WRAPPER_BLIT", false);
+                     (!wsi->android_auto_blit && debug_get_bool_option("WRAPPER_BLIT", false));
+   wsi->android_log_swapchain = debug_get_bool_option("WRAPPER_WSI_LOG", false);
 #define WSI_GET_CB(func) \
    PFN_vk##func func = (PFN_vk##func)proc_addr(pdevice, "vk" #func)
    WSI_GET_CB(GetPhysicalDeviceExternalSemaphoreProperties);
@@ -146,6 +149,11 @@ wsi_device_init(struct wsi_device *wsi,
 
    for (unsigned i = 0; i < wsi->queue_family_count; i++) {
       VkFlags req_flags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT;
+#ifdef VK_WSI_ANDROID_AHB
+      /* vkCmdBlitImage requires a graphics-capable queue family. */
+      if (!wsi->sw && (wsi->android_auto_blit || wsi->needs_blit))
+         req_flags = VK_QUEUE_GRAPHICS_BIT;
+#endif
       if (queue_properties[i].queueFlags & req_flags)
          wsi->queue_supports_blit |= BITFIELD64_BIT(i);
 
@@ -3469,10 +3477,7 @@ wsi_cmd_blit_image_to_image(VkCommandBuffer cmd_buffer,
 
 #ifdef VK_WSI_ANDROID_AHB
    if (info->image_type == WSI_IMAGE_TYPE_ANDROID) {
-      /* The presented AHardwareBuffer is always R8G8B8A8 while the
-       * application renders into its swapchain format (B8G8R8A8 when
-       * blitting), so use a blit to get the channel order converted.
-       */
+      /* Convert the application's format to the negotiated AHB channel order. */
       const VkImageBlit image_blit = {
          .srcSubresource = {
             .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
@@ -3591,7 +3596,9 @@ wsi_finish_create_blit_context(const struct wsi_swapchain *chain,
       const VkCommandBufferBeginInfo begin_info = {
          .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
       };
-      wsi->BeginCommandBuffer(cmd_buffer, &begin_info);
+      result = wsi->BeginCommandBuffer(cmd_buffer, &begin_info);
+      if (result != VK_SUCCESS)
+         return result;
 
       switch (chain->blit.type) {
       case WSI_SWAPCHAIN_BUFFER_BLIT: {

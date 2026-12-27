@@ -176,6 +176,9 @@ struct wrapper_device {
    struct list_head device_memory_list;
    /* VkDeviceMemory -> struct wrapper_device_memory (emulated placed maps) */
    struct hash_table_u64 *memory_table;
+   /* External handle masks, separate from BCn tracking. Protected by resource_mutex. */
+   struct hash_table_u64 *external_images;
+   struct hash_table_u64 *external_buffers;
    /* VkDeviceMemory -> size << 4 | heap index, for the emulated
     * VK_EXT_memory_budget (NULL when not emulated) */
    struct hash_table_u64 *budget_table;

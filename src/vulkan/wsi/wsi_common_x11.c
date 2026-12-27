@@ -2743,10 +2743,15 @@ x11_image_init(VkDevice device_h, struct x11_swapchain *chain,
 {
    VkResult result;
 
-   result = wsi_create_image(&chain->base, &chain->base.image_info,
-                             &image->base);
-   if (result != VK_SUCCESS)
-      return result;
+#ifdef VK_WSI_ANDROID_AHB
+   if (chain->base.image_info.image_type != WSI_IMAGE_TYPE_ANDROID)
+#endif
+   {
+      result = wsi_create_image(&chain->base, &chain->base.image_info,
+                                &image->base);
+      if (result != VK_SUCCESS)
+         return result;
+   }
 
    image->update_region = None;
    if (chain->base.wsi->sw && !chain->has_mit_shm)
@@ -2823,6 +2828,9 @@ x11_image_init(VkDevice device_h, struct x11_swapchain *chain,
                 * image */
             }
 #endif
+            if (image->update_region != None)
+               xcb_xfixes_destroy_region(chain->conn, image->update_region);
+            wsi_destroy_image(&chain->base, &image->base);
             return VK_ERROR_OUT_OF_HOST_MEMORY;
          }
       }
@@ -2942,6 +2950,8 @@ fail_pixmap:
    xcb_discard_reply(chain->conn, cookie.sequence);
 
 fail_image:
+   if (image->update_region != None)
+      xcb_xfixes_destroy_region(chain->conn, image->update_region);
    wsi_destroy_image(&chain->base, &image->base);
 
 #else
@@ -3170,6 +3180,7 @@ x11_swapchain_destroy(struct wsi_swapchain *wsi_chain,
                                              XCB_PRESENT_EVENT_MASK_NO_EVENT);
    xcb_discard_reply(chain->conn, cookie.sequence);
 #endif
+   xcb_free_gc(chain->conn, chain->gc);
    mtx_destroy(&chain->present_progress_mutex);
    u_cnd_monotonic_destroy(&chain->present_progress_cond);
    mtx_destroy(&chain->thread_state_lock);
@@ -3276,6 +3287,75 @@ x11_get_min_image_count_for_present_mode(struct wsi_device *wsi_device,
    else
       return min_image_count;
 }
+
+#ifdef VK_WSI_ANDROID_AHB
+/* Complete the Vulkan part before handing any pixmaps to X. A retry must
+ * rebuild every image and the command pools, never mix paths in one chain. */
+static VkResult
+x11_init_ahb_images(struct x11_swapchain *chain, struct wsi_device *wsi,
+                    VkDevice device, const VkSwapchainCreateInfoKHR *create,
+                    const VkAllocationCallbacks *alloc, uint32_t count)
+{
+   struct wsi_android_image_params params = {
+      .base.image_type = WSI_IMAGE_TYPE_ANDROID,
+      .blit = wsi->needs_blit,
+      .ubwc = !wsi->needs_blit && wsi->android_ahb_ubwc &&
+              (create->imageFormat == VK_FORMAT_R8G8B8A8_UNORM ||
+               create->imageFormat == VK_FORMAT_R8G8B8A8_SRGB),
+   };
+
+   for (;;) {
+      VkResult result = wsi_swapchain_init(wsi, &chain->base, device, create,
+                                            &params.base, alloc);
+      bool initialized = result == VK_SUCCESS;
+      if (initialized) {
+         chain->base.image_count = count;
+         uint32_t i = 0;
+         for (; i < count; i++) {
+            result = wsi_create_image(&chain->base, &chain->base.image_info,
+                                      &chain->images[i].base);
+            if (result != VK_SUCCESS)
+               break;
+         }
+         if (result == VK_SUCCESS) {
+            if (wsi->android_log_swapchain)
+               mesa_logi("wsi: %u AHB images ready (%s)", count,
+                         params.blit ? "blit" : params.ubwc ? "direct UBWC" : "direct");
+            return VK_SUCCESS;
+         }
+
+         if (wsi->android_log_swapchain)
+            mesa_logw("wsi: image %u of %u failed (%d)", i + 1, count, result);
+         while (i > 0)
+            wsi_destroy_image(&chain->base, &chain->images[--i].base);
+         wsi_swapchain_finish(&chain->base);
+      }
+
+      /* A failed format probe is independent of gralloc usage. Never retry
+       * device loss, host OOM or a failed blit. */
+      if (params.blit ||
+          (result != VK_ERROR_FORMAT_NOT_SUPPORTED &&
+           result != VK_ERROR_INVALID_EXTERNAL_HANDLE &&
+           result != VK_ERROR_FEATURE_NOT_PRESENT &&
+           result != VK_ERROR_INITIALIZATION_FAILED &&
+           result != VK_ERROR_OUT_OF_DEVICE_MEMORY))
+         return result;
+
+      if (initialized && params.ubwc) {
+         mesa_logw("wsi: UBWC failed (%d), retrying uncompressed AHB", result);
+         params.ubwc = false;
+      } else if (wsi->android_auto_blit && wsi->queue_supports_blit &&
+                 !(create->flags & VK_SWAPCHAIN_CREATE_PROTECTED_BIT_KHR) &&
+                 create->imageArrayLayers == 1) {
+         mesa_logw("wsi: direct AHB failed (%d), retrying with blit", result);
+         params.ubwc = false;
+         params.blit = true;
+      } else {
+         return result;
+      }
+   }
+}
+#endif
 
 /**
  * Create the swapchain.
@@ -3392,7 +3472,7 @@ x11_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
    }
 #endif
 
-#ifdef HAVE_X11_DRM
+#if defined(HAVE_X11_DRM) && !defined(VK_WSI_ANDROID_AHB)
    struct wsi_drm_image_params drm_image_params;
    uint32_t num_modifiers[2] = {0, 0};
 #endif
@@ -3405,13 +3485,7 @@ x11_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
          .alloc_shm = wsi_conn->has_mit_shm ? &alloc_shm : NULL,
       };
       image_params = &cpu_image_params.base;
-#ifdef VK_WSI_ANDROID_AHB
-   } else if (true) {
-      static const struct wsi_base_image_params android_image_params = {
-         .image_type = WSI_IMAGE_TYPE_ANDROID,
-      };
-      image_params = (struct wsi_base_image_params *)&android_image_params;
-#endif
+#ifndef VK_WSI_ANDROID_AHB
    } else {
 #ifdef HAVE_X11_DRM
       drm_image_params = (struct wsi_drm_image_params) {
@@ -3440,10 +3514,17 @@ x11_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
 #else
       UNREACHABLE("X11 DRM support missing!");
 #endif
+#endif
    }
 
-   result = wsi_swapchain_init(wsi_device, &chain->base, device, pCreateInfo,
-                               image_params, pAllocator);
+#ifdef VK_WSI_ANDROID_AHB
+   if (!wsi_device->sw)
+      result = x11_init_ahb_images(chain, wsi_device, device, pCreateInfo,
+                                   pAllocator, num_images);
+   else
+#endif
+      result = wsi_swapchain_init(wsi_device, &chain->base, device, pCreateInfo,
+                                  image_params, pAllocator);
 
    for (int i = 0; i < ARRAY_SIZE(modifiers); i++)
       vk_free(pAllocator, modifiers[i]);
@@ -3530,6 +3611,11 @@ x11_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
       xcb_register_for_special_xge(chain->conn, &xcb_present_id,
                                    chain->event_id, NULL);
 #endif
+   /* Images before this index have been handed to x11_image_init(), which
+    * consumes its Vulkan image even on failure. */
+#ifdef VK_WSI_ANDROID_AHB
+   uint32_t consumed = 0;
+#endif
    /* Create the graphics context. */
    chain->gc = xcb_generate_id(chain->conn);
    if (!chain->gc) {
@@ -3547,6 +3633,9 @@ x11_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
 
    uint32_t image = 0;
    for (; image < chain->base.image_count; image++) {
+#ifdef VK_WSI_ANDROID_AHB
+      consumed = image + 1;
+#endif
       result = x11_image_init(device, chain, pCreateInfo, pAllocator,
                               &chain->images[image]);
       if (result != VK_SUCCESS)
@@ -3623,13 +3712,26 @@ fail_init_images:
    for (uint32_t j = 0; j < image; j++)
       x11_image_finish(chain, pAllocator, &chain->images[j]);
 
+   xcb_free_gc(chain->conn, chain->gc);
 fail_register:
+#ifdef VK_WSI_ANDROID_AHB
+   if (!wsi_device->sw) {
+      for (uint32_t j = consumed; j < num_images; j++)
+         wsi_destroy_image(&chain->base, &chain->images[j].base);
+   }
+#endif
 #ifdef HAVE_X11_DRM
    xcb_unregister_for_special_event(chain->conn, chain->special_event);
+   xcb_present_select_input(chain->conn, chain->event_id, chain->window,
+                            XCB_PRESENT_EVENT_MASK_NO_EVENT);
 #endif
    wsi_swapchain_finish(&chain->base);
 
 fail_alloc:
+   u_cnd_monotonic_destroy(&chain->present_progress_cond);
+   u_cnd_monotonic_destroy(&chain->thread_state_cond);
+   mtx_destroy(&chain->present_progress_mutex);
+   mtx_destroy(&chain->thread_state_lock);
    vk_free(pAllocator, chain);
 
    assert(result != VK_SUCCESS);

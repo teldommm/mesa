@@ -1172,6 +1172,10 @@ wrapper_DestroyDevice(VkDevice _device, const VkAllocationCallbacks* pAllocator)
       _mesa_hash_table_u64_destroy(device->budget_table);
    }
 
+   if (device->external_images)
+      _mesa_hash_table_u64_destroy(device->external_images);
+   if (device->external_buffers)
+      _mesa_hash_table_u64_destroy(device->external_buffers);
    _mesa_hash_table_u64_destroy(device->memory_table);
    simple_mtx_destroy(&device->resource_mutex);
    vk_device_finish(&device->vk);

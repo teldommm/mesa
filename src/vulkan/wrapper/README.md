@@ -105,14 +105,32 @@ AHardwareBuffers:
 * only one channel order is exposed (`WRAPPER_SURFACE_FORMAT`, R8G8B8A8 by default);
 * `_MESA_DRV*` window properties instead of `_VARIABLE_REFRESH`.
 
+The default path probes the requested format, flags, usage and dimensions for
+AHB import. An unsuccessful compressed allocation or import retries with
+ordinary buffers. If direct rendering is incompatible, the wrapper can rebuild
+the entire swapchain with a blit before it sends any pixmaps to X11. Device
+loss, host allocation failures and X11 errors stop creation. Automatic blit
+requires an unprotected single layer, a graphics queue and compatible blit
+formats. A successful import cannot detect a black frame or swapped colors.
+
+For placed mapping, the wrapper intersects the requested memory backend with
+the external handle types declared by a dedicated buffer or image. Untracked
+or incompatible dedicated resources use native allocation and cannot use
+emulated placed mapping. Explicit imports and exports remain with the driver.
+
+Run `python3 src/vulkan/wrapper/tests/test_ahb_fallback.py` from the source
+root for the host mock checks. Verify presentation, colors and resize on a
+device with both manual modes and automatic fallback before release.
+
 ## Environment variables
 
 | Variable | Meaning |
 |---|---|
 | `ADRENOTOOLS_DRIVER_PATH`, `ADRENOTOOLS_DRIVER_NAME`, `ADRENOTOOLS_HOOKS_PATH`, `ADRENOTOOLS_REDIRECT_DIR` | custom driver loading |
-| `WRAPPER_SURFACE_FORMAT` | `rgba8` (default) or `bgra8`: channel order of the swapchain images, must match the emulator's buffers |
+| `WRAPPER_SURFACE_FORMAT` | `rgba8` (default) or `bgra8` to match the emulator. Use `auto` only if the host accepts both orders. It prefers RGBA and checks BGRA when the RGBA import query reports unsupported format |
 | `WRAPPER_AHB_UBWC` | `1`: allocate the R8G8B8A8 swapchain images UBWC compressed (Qualcomm gralloc). Only with the proprietary Adreno driver and `rgba8`; ignored otherwise (default: off) |
-| `WRAPPER_BLIT` / `MESA_VK_WSI_DEBUG=blit` | render to an intermediate image and blit |
+| `WRAPPER_BLIT` | `auto` (default) tries direct rendering first. `0` keeps direct rendering without the probe or blit fallback. `1` or `MESA_VK_WSI_DEBUG=blit` forces the original blit path |
+| `WRAPPER_WSI_LOG` | `1` logs image extent, format, usage, mode and image count during swapchain creation |
 | `MESA_VK_WSI_NO_RENDER_WAIT=1` | X11 WSI: don't wait for the render fence in the present thread before PresentPixmap (upstream behaviour; frames may reach the compositor unfinished) |
 | `WRAPPER_MAX_IMAGE_COUNT` | pin the swapchain length |
 | `WRAPPER_DISABLE_PLACED` | don't emulate VK_EXT_map_memory_placed |

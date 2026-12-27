@@ -718,11 +718,11 @@ bcn_restore_image(struct bcn_image_patch *patch)
    patch->list->pViewFormats = patch->saved_formats;
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL
-wrapper_CreateImage(VkDevice _device,
-                    const VkImageCreateInfo *pCreateInfo,
-                    const VkAllocationCallbacks *pAllocator,
-                    VkImage *pImage)
+static VkResult
+bcn_create_image(VkDevice _device,
+                 const VkImageCreateInfo *pCreateInfo,
+                 const VkAllocationCallbacks *pAllocator,
+                 VkImage *pImage)
 {
    VK_FROM_HANDLE(wrapper_device, device, _device);
 
@@ -772,11 +772,73 @@ wrapper_CreateImage(VkDevice _device,
    return VK_SUCCESS;
 }
 
+/* A missing record always means native dedicated allocation, including
+ * failure to allocate a tracking table. Never guess a handle type. */
+static void
+track_external_resource(struct wrapper_device *device,
+                        struct hash_table_u64 **table, uint64_t key,
+                        VkExternalMemoryHandleTypeFlags types)
+{
+   if (!types || !device->vk.enabled_features.memoryMapPlaced)
+      return;
+
+   simple_mtx_lock(&device->resource_mutex);
+   if (!*table)
+      *table = _mesa_hash_table_u64_create(NULL);
+   if (*table)
+      _mesa_hash_table_u64_insert(*table, key, (void *)(uintptr_t)types);
+   simple_mtx_unlock(&device->resource_mutex);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+wrapper_CreateImage(VkDevice _device,
+                    const VkImageCreateInfo *pCreateInfo,
+                    const VkAllocationCallbacks *pAllocator,
+                    VkImage *pImage)
+{
+   VK_FROM_HANDLE(wrapper_device, device, _device);
+   VkResult result = bcn_create_image(_device, pCreateInfo, pAllocator, pImage);
+   if (result == VK_SUCCESS) {
+      const VkExternalMemoryImageCreateInfo *ext =
+         vk_find_struct_const(pCreateInfo->pNext, EXTERNAL_MEMORY_IMAGE_CREATE_INFO);
+      if (ext)
+         track_external_resource(device, &device->external_images,
+                                 (uint64_t)(uintptr_t)*pImage, ext->handleTypes);
+   }
+   return result;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+wrapper_CreateBuffer(VkDevice _device,
+                     const VkBufferCreateInfo *pCreateInfo,
+                     const VkAllocationCallbacks *pAllocator,
+                     VkBuffer *pBuffer)
+{
+   VK_FROM_HANDLE(wrapper_device, device, _device);
+   VkResult result = device->dispatch_table.CreateBuffer(
+      device->dispatch_handle, pCreateInfo, pAllocator, pBuffer);
+   if (result == VK_SUCCESS) {
+      const VkExternalMemoryBufferCreateInfo *ext =
+         vk_find_struct_const(pCreateInfo->pNext, EXTERNAL_MEMORY_BUFFER_CREATE_INFO);
+      if (ext)
+         track_external_resource(device, &device->external_buffers,
+                                 (uint64_t)(uintptr_t)*pBuffer, ext->handleTypes);
+   }
+   return result;
+}
+
 VKAPI_ATTR void VKAPI_CALL
 wrapper_DestroyImage(VkDevice _device, VkImage image,
                      const VkAllocationCallbacks *pAllocator)
 {
    VK_FROM_HANDLE(wrapper_device, device, _device);
+
+   if (image && device->vk.enabled_features.memoryMapPlaced) {
+      simple_mtx_lock(&device->resource_mutex);
+      if (device->external_images)
+         _mesa_hash_table_u64_remove(device->external_images, (uint64_t)(uintptr_t)image);
+      simple_mtx_unlock(&device->resource_mutex);
+   }
 
    if (device->bcn_active && image != VK_NULL_HANDLE) {
       simple_mtx_lock(&device->resource_mutex);
@@ -927,6 +989,13 @@ wrapper_DestroyBuffer(VkDevice _device, VkBuffer buffer,
                       const VkAllocationCallbacks *pAllocator)
 {
    VK_FROM_HANDLE(wrapper_device, device, _device);
+
+   if (buffer && device->vk.enabled_features.memoryMapPlaced) {
+      simple_mtx_lock(&device->resource_mutex);
+      if (device->external_buffers)
+         _mesa_hash_table_u64_remove(device->external_buffers, (uint64_t)(uintptr_t)buffer);
+      simple_mtx_unlock(&device->resource_mutex);
+   }
 
    if (device->bcn_active && buffer != VK_NULL_HANDLE) {
       simple_mtx_lock(&device->resource_mutex);

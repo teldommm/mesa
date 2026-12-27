@@ -626,6 +626,12 @@ wsi_metal_configure_image(const struct wsi_swapchain *chain,
 #endif /* defined(VK_USE_PLATFORM_METAL_EXT) */
 
 #ifdef VK_WSI_ANDROID_AHB
+struct wsi_android_image_params {
+   struct wsi_base_image_params base;
+   bool blit;
+   bool ubwc;
+};
+
 enum wsi_swapchain_blit_type
 wsi_get_android_blit_type(const struct wsi_device *wsi,
                           const struct wsi_base_image_params *params,

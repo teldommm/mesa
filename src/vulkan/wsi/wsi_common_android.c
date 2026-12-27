@@ -30,10 +30,69 @@ wsi_get_android_blit_type(const struct wsi_device *wsi,
                           const struct wsi_base_image_params *params,
                           VkDevice device)
 {
-   if (wsi->needs_blit)
+   const struct wsi_android_image_params *android_params =
+      (const struct wsi_android_image_params *)params;
+   if (android_params->blit || wsi->needs_blit)
       return WSI_SWAPCHAIN_IMAGE_BLIT;
 
    return WSI_SWAPCHAIN_NO_BLIT;
+}
+
+/* Probe the actual image, without allocating a temporary gralloc buffer. */
+VkResult
+wsi_android_check_import(const struct wsi_device *wsi,
+                         const VkImageCreateInfo *create)
+{
+   if (!wsi->GetPhysicalDeviceImageFormatProperties2 ||
+       !wsi->GetAndroidHardwareBufferPropertiesANDROID)
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+
+   /* Forward a mutable image's view formats without passing creation-only
+    * structures to the physical-device query. */
+   VkImageFormatListCreateInfo views = {0};
+   for (const VkBaseInStructure *s = create->pNext; s; s = s->pNext) {
+      if (s->sType == VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO) {
+         views = *(const VkImageFormatListCreateInfo *)s;
+         views.pNext = NULL;
+         break;
+      }
+   }
+   const VkPhysicalDeviceExternalImageFormatInfo external = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO,
+      .pNext = views.viewFormatCount ? &views : NULL,
+      .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID,
+   };
+   const VkPhysicalDeviceImageFormatInfo2 query = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
+      .pNext = &external,
+      .format = create->format,
+      .type = create->imageType,
+      .tiling = create->tiling,
+      .usage = create->usage,
+      .flags = create->flags,
+   };
+   VkExternalImageFormatProperties external_props = {
+      .sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES,
+   };
+   VkImageFormatProperties2 props = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2,
+      .pNext = &external_props,
+   };
+   VkResult result = wsi->GetPhysicalDeviceImageFormatProperties2(wsi->pdevice,
+                                                                  &query, &props);
+   if (result != VK_SUCCESS)
+      return result;
+
+   const VkImageFormatProperties *limits = &props.imageFormatProperties;
+   if (!(external_props.externalMemoryProperties.externalMemoryFeatures &
+         VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT) ||
+       create->extent.width > limits->maxExtent.width ||
+       create->extent.height > limits->maxExtent.height ||
+       create->arrayLayers > limits->maxArrayLayers ||
+       !(create->samples & limits->sampleCounts))
+      return VK_ERROR_FORMAT_NOT_SUPPORTED;
+
+   return VK_SUCCESS;
 }
 
 static VkResult
@@ -61,10 +120,19 @@ wsi_get_ahardware_buffer_properties(const struct wsi_swapchain *chain,
       wsi->GetAndroidHardwareBufferPropertiesANDROID(chain->device,
                                                      image->ahardware_buffer,
                                                      props);
-   if (result != VK_SUCCESS)
+   if (result != VK_SUCCESS) {
       mesa_loge("wsi: failed to get AHardwareBuffer properties (%d)", result);
+      return result;
+   }
 
-   return result;
+   /* wsi_select_device_memory_type assumes a device-local type exists. */
+   for (uint32_t i = 0; i < wsi->memory_props.memoryTypeCount; i++) {
+      if ((props->memoryTypeBits & (1u << i)) &&
+          (wsi->memory_props.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
+         return VK_SUCCESS;
+   }
+   mesa_logw("wsi: no device-local AHB memory type (mask %#x)", props->memoryTypeBits);
+   return VK_ERROR_INVALID_EXTERNAL_HANDLE;
 }
 
 /* Direct rendering: the presented VkImage is bound to the AHardwareBuffer. */
@@ -149,6 +217,20 @@ wsi_create_ahardware_buffer_blit_context(const struct wsi_swapchain *chain,
                                                 &format_props);
    if (result != VK_SUCCESS)
       return result;
+
+   if (format_props.format == VK_FORMAT_UNDEFINED)
+      return VK_ERROR_FORMAT_NOT_SUPPORTED;
+
+   if (!wsi->needs_blit) {
+      VkFormatProperties src, dst;
+      if (!wsi->GetPhysicalDeviceFormatProperties || !wsi->CmdBlitImage)
+         return VK_ERROR_FEATURE_NOT_PRESENT;
+      wsi->GetPhysicalDeviceFormatProperties(wsi->pdevice, info->create.format, &src);
+      wsi->GetPhysicalDeviceFormatProperties(wsi->pdevice, format_props.format, &dst);
+      if (!(src.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) ||
+          !(dst.linearTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT))
+         return VK_ERROR_FORMAT_NOT_SUPPORTED;
+   }
 
    const VkExternalMemoryImageCreateInfo external_memory_info = {
       .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
@@ -270,14 +352,13 @@ wsi_vk_format_to_ahardware_buffer_format(VkFormat format)
  * Everything else keeps the CPU bits the emulator's CPU drawing needs.
  */
 static uint64_t
-wsi_android_image_usage(const struct wsi_device *wsi, bool blit,
-                        uint32_t ahb_format)
+wsi_android_image_usage(bool ubwc, bool blit, uint32_t ahb_format)
 {
    const uint64_t usage = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE |
                           AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER |
                           AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY;
 
-   if (!blit && wsi->android_ahb_ubwc &&
+   if (!blit && ubwc &&
        ahb_format == AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM)
       return usage | AHARDWAREBUFFER_USAGE_VENDOR_0;
 
@@ -295,6 +376,8 @@ wsi_configure_android_image(const struct wsi_swapchain *chain,
    assert(chain->blit.type == WSI_SWAPCHAIN_NO_BLIT ||
           chain->blit.type == WSI_SWAPCHAIN_IMAGE_BLIT);
 
+   const struct wsi_android_image_params *android_params =
+      (const struct wsi_android_image_params *)params;
    const bool blit = chain->blit.type == WSI_SWAPCHAIN_IMAGE_BLIT;
    const VkExternalMemoryHandleTypeFlags handle_type =
       VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
@@ -307,8 +390,20 @@ wsi_configure_android_image(const struct wsi_swapchain *chain,
    /* wsi_configure_image() clears the whole info struct. */
    info->image_type = WSI_IMAGE_TYPE_ANDROID;
 
+   if (!blit && chain->wsi->android_auto_blit) {
+      result = wsi_android_check_import(chain->wsi, &info->create);
+      if (result != VK_SUCCESS) {
+         mesa_logw("wsi: AHB import probe failed (%d), format %d usage %#x flags %#x",
+                   result, info->create.format, info->create.usage, info->create.flags);
+         return result;
+      }
+   }
+
+   /* Preserve the host order on automatic fallback. Forced blit retains
+    * the original RGBA destination for compatibility. */
+   const bool bgra_dst = !chain->wsi->needs_blit && chain->wsi->force_bgra8_unorm_first;
    const uint32_t ahb_format = blit ?
-      AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM :
+      (bgra_dst ? WSI_AHB_FORMAT_B8G8R8A8_UNORM : AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM) :
       wsi_vk_format_to_ahardware_buffer_format(info->create.format);
    if (ahb_format == 0) {
       mesa_loge("wsi: swapchain format %d can't be backed by an "
@@ -330,8 +425,15 @@ wsi_configure_android_image(const struct wsi_swapchain *chain,
       .height = pCreateInfo->imageExtent.height,
       .layers = pCreateInfo->imageArrayLayers,
       .format = ahb_format,
-      .usage = wsi_android_image_usage(chain->wsi, blit, ahb_format),
+      .usage = wsi_android_image_usage(android_params->ubwc, blit, ahb_format),
    };
+
+   if (chain->wsi->android_log_swapchain)
+      mesa_logi("wsi: %ux%u %s VkFormat=%d usage=%#x AHB=%u usage=%#llx",
+                pCreateInfo->imageExtent.width, pCreateInfo->imageExtent.height,
+                blit ? "blit" : android_params->ubwc ? "direct UBWC" : "direct",
+                info->create.format, info->create.usage, ahb_format,
+                (unsigned long long)info->ahardware_buffer_desc->usage);
 
    if (blit) {
       wsi_configure_image_blit_image(chain, info);

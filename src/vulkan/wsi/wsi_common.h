@@ -106,6 +106,8 @@ struct wsi_device {
     * (Qualcomm gralloc).  Set by the wrapper only for the proprietary Adreno
     * driver, when asked for with WRAPPER_AHB_UBWC. */
    bool android_ahb_ubwc;
+   bool android_auto_blit;
+   bool android_log_swapchain;
 
    /* Cached result for wsi_drm_check_dma_buf_sync_file_import_export(). */
    uint32_t cached_sync_file_import_export_result;
@@ -286,6 +288,13 @@ struct wsi_device_options {
    bool emulate_24as32;
    bool supports_core_timeline_semaphore;
 };
+
+#ifdef VK_WSI_ANDROID_AHB
+VkResult
+wsi_android_check_import(const struct wsi_device *wsi,
+                         const VkImageCreateInfo *create);
+
+#endif
 
 VkResult
 wsi_device_init(struct wsi_device *wsi,
